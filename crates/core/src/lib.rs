@@ -67,3 +67,37 @@ impl Snapshot {
             })
     }
 }
+
+use std::{env, io::Read, net::SocketAddr, os::unix::fs::PermissionsExt};
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub fn address() -> Result<SocketAddr, Error> {
+    let addr: SocketAddr = match env::var("LOCALHUB_ADDR") {
+        Ok(s) => s.parse()?,
+        Err(env::VarError::NotPresent) => "127.0.0.1:8787".parse()?,
+        Err(e) => return Err(e.into()),
+    };
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err("LOCALHUB_ADDR requires a loopback IP and nonzero port".into());
+    }
+    Ok(addr)
+}
+pub fn token() -> Result<String, Error> {
+    let file =
+        std::fs::File::open(env::var_os("LOCALHUB_TOKEN_FILE").ok_or("set LOCALHUB_TOKEN_FILE")?)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err("use a private token file (chmod 600)".into());
+    }
+    let mut s = String::new();
+    file.take(260).read_to_string(&mut s)?;
+    let token = s.trim_end_matches(['\r', '\n']);
+    if s.len() >= 260
+        || !(32..=256).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+    {
+        return Err("expected a 32–256 character bearer token".into());
+    }
+    Ok(token.to_owned())
+}
