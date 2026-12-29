@@ -88,7 +88,8 @@ def run(driver):
               banner.textContent = 'TEST FIXTURE – simulated telemetry';
               document.body.prepend(banner);
               const id = 'a98b778e-b478-4f65-ba91-9c7372915180';
-              window.fixture = { calls: 0, offline: false, lost: false, revoked: false };
+              window.fixture = { calls: 0, offline: false, lost: false, revoked: false,
+                                 scanError: 'camera_denied', confirmations: 0 };
               const state = window.fixture;
               function check() {
                 state.calls++;
@@ -97,6 +98,15 @@ def run(driver):
               }
               startMonitor({
                 load: async () => null,
+                scan: async () => {
+                  if (state.scanError) throw state.scanError;
+                  return {origin:'https://192.168.0.2:8788',fingerprint:'ab'.repeat(32)};
+                },
+                confirm: async () => {
+                  state.confirmations++;
+                  return 'https://192.168.0.2:8788';
+                },
+                discard: async () => { state.discarded = true; },
                 enroll: async () => 'https://127.0.0.1:8788',
                 logout: async () => {},
                 reconnect: async () => 'https://127.0.0.1:8788',
@@ -122,7 +132,26 @@ def run(driver):
         assert result is True, result
         until(lambda: js("return !document.querySelector('#setup').hidden"))
         assert js("return innerWidth === 320 && document.documentElement.scrollWidth === 320")
-        js("document.querySelector('#enrollment').dispatchEvent(new Event('submit', {cancelable:true}))")
+        assert js("return !document.querySelector('.manual').open")
+        js("document.querySelector('#scan').click()")
+        until(lambda: js("return document.querySelector('#notice').textContent.includes('Camera access was denied')"))
+        js("fixture.scanError = 'invalid_qr'; document.querySelector('#scan').click()")
+        until(lambda: js("return document.querySelector('#notice').textContent.includes('valid LocalHub pairing QR')"))
+        js("fixture.scanError = null; document.querySelector('#scan').click()")
+        until(lambda: js("return !document.querySelector('#scan-confirm').hidden"))
+        assert js("""
+            return fixture.confirmations === 0 && fixture.calls === 0 &&
+              document.querySelector('#qr-origin').textContent === 'https://192.168.0.2:8788' &&
+              document.querySelector('#qr-fingerprint').textContent === 'ab'.repeat(32) &&
+              document.documentElement.scrollWidth === 320;
+        """)
+        js("document.querySelector('#discard').click()")
+        until(lambda: js("return fixture.discarded && !document.querySelector('#scan-start').hidden"))
+        js("document.querySelector('#scan').click()")
+        until(lambda: js("return !document.querySelector('#scan-confirm').hidden"))
+        js("document.querySelector('#scan-again').click()")
+        until(lambda: js("return !document.querySelector('#scan-confirm').hidden"))
+        js("document.querySelector('#confirm').click()")
         until(lambda: js("return document.querySelector('.card-name')?.textContent === 'Test node'"))
         assert js("return document.querySelector('.card').textContent.includes('N/A')")
         js("""
@@ -155,11 +184,17 @@ def run(driver):
         until(lambda: js("return document.querySelector('#status').textContent === 'Connected'"))
         js("document.querySelector('#tab-connection').click()")
         until(lambda: js("return !document.querySelector('#settings').hidden"))
-        assert js("return document.querySelector('#relocate input').value === 'https://127.0.0.1:8788'")
+        assert js("return document.querySelector('#relocate input').value === 'https://192.168.0.2:8788'")
+        js("document.querySelector('#logout').click()")
+        until(lambda: js("return !document.querySelector('#setup').hidden"))
+        # Exercise the advanced fallback after discarding the QR enrollment.
+        js("document.querySelector('.manual').open = true")
+        js("document.querySelector('#enrollment').dispatchEvent(new Event('submit', {cancelable:true}))")
+        until(lambda: js("return !document.querySelector('#overview').hidden"))
         js("fixture.revoked = true")
         until(lambda: js("return !document.querySelector('#setup').hidden"))
         assert js("return document.querySelector('#notice').textContent.includes('Viewer access ended')")
-        print("Firefox at 320 CSS px passed fixture rendering, refresh, back, pause, recovery and revocation")
+        print("Firefox at 320 CSS px passed fixture QR confirmation, manual fallback, rendering, back, pause, recovery and revocation")
     finally:
         if session:
             try:

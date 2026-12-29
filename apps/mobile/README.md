@@ -38,16 +38,20 @@ relative to the repository root. The universal flavor contains only the
 requested ARM64 library. Gradle signs it with its Android debug key. Verify
 before installation with `"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose APK`.
 
-### Install on an authorized device
+### Install or update an authorized device
 
 Use an ARM64 phone or compatible emulator running Android 7.0 or newer.
 With USB debugging enabled and this workstation authorized on the device,
-run from the repository root. The second command uses the copy of the first
-Phase 5 APK in the local build output directory.
+run from the repository root. The second command uses the Phase 6 build
+in the local output directory. The Phase 6 APK retains application ID
+`io.localhub.monitor` and the Phase 5 debug signing certificate. Its
+version code is 2000. To reproduce an in-place debug update, retain the
+original Gradle debug keystore and point `ANDROID_USER_HOME` at its
+directory before rebuilding. Keep that keystore outside version control.
 
 ```bash
 adb devices -l
-adb -s "$AUTHORIZED_SERIAL" install -r target/localhub-arm64-debug.apk
+adb -s "$AUTHORIZED_SERIAL" install -r target/localhub-phase6-arm64-debug.apk
 ```
 
 ### Release signing
@@ -67,7 +71,35 @@ build_tools="$ANDROID_HOME/build-tools/36.0.0"
 
 See [Android APK signing](https://developer.android.com/tools/apksigner).
 
-## Pair with a hub
+## Scan to pair
+
+1. Run the [updated hub](../../DEPLOYMENT.md) with LAN HTTPS enabled on
+   its private IPv4 address. Put the phone on a network that can reach
+   this address and port.
+2. On the owner's trusted hub display, run `localhub hub viewer-qr`.
+   When running the binary directly with owner configuration loaded,
+   use `localhub-hub viewer-qr`. Widen the terminal to the printed width
+   so the QR stays intact. Each QR carries one code that expires in five
+   minutes. Keep the QR on the trusted display.
+3. In the app, tap **Scan QR** and grant camera access. Scan directly
+   from that display. Review the hub address and CA fingerprint, then tap
+   **Connect**. The address and fingerprint are both read from the QR.
+   The physical source of the QR supplies the out-of-band trust.
+4. The app checks the hub's certificate and address before sending the code.
+   It saves the viewer credential, hub URL and CA in its existing
+   Keystore-backed store. Relaunching the app restores the connection.
+   Use **Scan again** to discard a preview, or **Connection → Forget hub**
+   to remove the saved connection before scanning another hub.
+
+The camera opens only when scanning. It decodes locally and closes when
+it returns a result. If camera permission is denied, allow it in Android
+settings or open **Manual connection**. If an earlier installation is
+already paired, it will open the dashboard after the update. To exercise
+first-launch pairing on that phone, choose **Forget hub** first.
+
+### Manual pairing
+
+Use **Manual connection** for a hub DNS name or to enroll without a camera.
 
 1. Run a Phase 5 hub with LAN HTTPS enabled. Use the configured private IPv4
    address or DNS name included in the server certificate. The phone and hub
@@ -85,7 +117,7 @@ See [Android APK signing](https://developer.android.com/tools/apksigner).
 
 To list or revoke a viewer, use `localhub hub viewer-list` or
 `localhub hub viewer-revoke UUID`. The viewer API checks authorization for
-every request. App logout removes the saved credential from the phone.
+every request. **Forget hub** removes the saved credential from the phone.
 Revoke the viewer on the hub to invalidate the credential. To reconnect
 after a hub address change, use **Connection** and enter the new HTTPS
 origin. The new address must validate against the original CA and the
@@ -107,12 +139,33 @@ test uses labeled simulated telemetry to check the standalone frontend.
 ```bash
 cargo build --locked --release
 LOCALHUB_TEST_MOBILE=1 bash tests/viewer.sh
+bash tests/viewer-qr.sh YOUR_HOST_PRIVATE_IPV4
 python3 tests/mobile-ui.py /path/to/geckodriver
 ```
 
 Set `LOCALHUB_TEST_PROFILE=1` alongside `LOCALHUB_TEST_MOBILE=1` to time two
 30-second windows on Linux with and without one viewer polling over loopback
 TLS. The test reports peak process RSS and CPU as a share of one core.
+
+### Phase 6 results
+
+The updated ARM64 debug APK is 36,988,071 bytes (35.27 MiB). Its SHA-256 is
+`c2496b1e0467ecb83c96480a9760d6a9a06795a0004f109a1178af1917639dcb`.
+The APK signature matches Phase 5, and the SDK tools verified its ARM64 ABI
+and 16 KiB ZIP alignment. The release hub and agent are
+`target/release/localhub-hub` and `target/release/localhub-agent`.
+
+The terminal QR decoded in a round-trip test. QR and manual viewer
+integrations passed against real hub binaries on Linux. The QR suite
+covered wrong CA, expiry, replay, restoring the credential in a fresh
+process after a hub restart, and revocation. The 320 CSS px Firefox harness
+exercised first launch, camera-denial and invalid-code messages using test
+fixtures, review and confirmation, Scan again, Forget hub, and the manual
+fallback. The updated APK was built and inspected on Linux. Its camera
+permission prompt, scan, update installation, and Keystore restore still
+require testing on the physical Android phone.
+
+### Phase 5 baseline
 
 The first Phase 5 build produced a 36,442,497-byte ARM64 debug APK. The
 Android SDK tools verified its debug signature, ABI and 16 KiB ZIP alignment.

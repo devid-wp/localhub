@@ -167,6 +167,7 @@ their original scope.
 | Listener | Method and path | Access |
 | --- | --- | --- |
 | Loopback | `POST /admin/viewer-code` | Owner bearer token |
+| Loopback | `POST /admin/viewer-qr` | Owner bearer token |
 | Loopback | `GET /admin/viewers` | Owner bearer token |
 | Loopback | `DELETE /admin/viewers/{id}` | Owner bearer token |
 | LAN HTTPS | `POST /mobile/v1/pair` | Single-use viewer code |
@@ -191,3 +192,31 @@ Agent and owner credentials do not authorize viewer reads. Viewer
 credentials do not authorize agent uploads or owner operations. Revocation
 applies to subsequent requests on existing connections. The existing LAN
 per-peer limits apply, with a separate budget for viewer pairing attempts.
+
+
+### Version 1 pairing QR
+
+The owner-only loopback endpoint returns the QR text as a no-store
+response. The CLI renders that text as a terminal QR. A listener on
+a private IPv4 address is required. The QR is limited to 1,200 ASCII bytes
+and a 133-module symbol before the quiet zone.
+
+The prefix is `LHQ1:` followed by unpadded URL-safe Base64 of the following
+fields in order.
+
+| Field | Bytes |
+| --- | ---: |
+| Unix expiry in milliseconds, big-endian | 8 |
+| RFC 1918 IPv4 address octets | 4 |
+| HTTPS port, big-endian | 2 |
+| SHA-256 of the DER certificate | 32 |
+| ASCII viewer code including the `lhvc_` prefix | 69 |
+| Public CA certificate in DER format | Remaining bytes |
+
+The viewer checks the schema, bounds, expiry and CA digest before
+confirmation. The digest checks consistency within the QR. The user
+supplies trust by scanning directly from the owner's trusted display
+and approving the shown address and fingerprint. The client validates
+the hub certificate chain and IP SAN over HTTPS before submitting to
+`/mobile/v1/pair`. The hub still enforces the original five-minute
+lifetime and single-use redemption using its monotonic clock.
