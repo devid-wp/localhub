@@ -1,3 +1,4 @@
+mod history;
 mod registry;
 mod tls;
 use axum::{
@@ -42,6 +43,7 @@ impl Entry {
     }
 }
 struct Database {
+    history: history::History,
     entries: BTreeMap<Uuid, Entry>,
     registry: registry::Registry,
 }
@@ -136,11 +138,13 @@ fn record(db: &mut Database, headers: HeaderMap, snapshot: Snapshot) -> StatusCo
     if db.len() >= 256 && !db.ids().contains(&snapshot.device_id) {
         return StatusCode::INSUFFICIENT_STORAGE;
     }
+    let at = now_ms();
+    db.history.record(&snapshot, at);
     db.entries.insert(
         snapshot.device_id,
         Entry {
             snapshot,
-            last_seen_ms: now_ms(),
+            last_seen_ms: at,
             received: Instant::now(),
             timeout,
         },
@@ -182,6 +186,8 @@ fn app(token: String, db: Store) -> Router {
         .route("/api/v1/metrics", post(submit))
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/devices/{id}", get(device))
+        .route("/api/v1/devices/{id}/history", get(history::query))
+        .route("/admin/history", get(history::status))
         .route("/admin/code", post(registry::issue))
         .route("/admin/devices", get(registry::list))
         .route(
@@ -211,7 +217,9 @@ async fn main() -> Result<(), Error> {
     let dir = localhub_core::private_dir("hub")?;
     let lock = std::fs::File::open(&dir)?;
     lock.try_lock().map_err(|_| "hub state already in use")?;
+    let history = history::History::start(dir.join("history.sqlite3"))?;
     let db = Arc::new(RwLock::new(Database {
+        history: history.clone(),
         entries: BTreeMap::new(),
         registry: registry::Registry::load(dir.join("devices.json"))?,
     }));
@@ -219,22 +227,31 @@ async fn main() -> Result<(), Error> {
     let listener = tokio::net::TcpListener::bind(localhub_core::address()?).await?;
     eprintln!("Listening on {}", listener.local_addr()?);
     let local = axum::serve(listener, router);
-    if let Some(s) = std::env::var_os("LOCALHUB_LAN_ADDR") {
-        let addr = s.to_str().ok_or("invalid LAN address")?.parse()?;
-        let config = tls::configure(&dir, addr).await?;
-        let lan = Router::new()
-            .route("/health", get(|| async { "ok" }))
-            .route("/api/v1/metrics", post(remote))
-            .route("/api/v1/pair", post(registry::pair))
-            .layer(DefaultBodyLimit::max(16384))
-            .layer(middleware::from_fn_with_state(db.clone(), limit_lan))
-            .with_state(db);
-        let server = axum_server::bind_rustls(std::net::SocketAddr::V4(addr), config)
-            .serve(lan.into_make_service_with_connect_info::<std::net::SocketAddr>());
-        tokio::select! {r=local=>r?,r=server=>r?}
-    } else {
-        local.await?;
-    }
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async {
+        tokio::select! {_=terminate.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+    };
+    let serve = async move {
+        if let Some(s) = std::env::var_os("LOCALHUB_LAN_ADDR") {
+            let addr = s.to_str().ok_or("invalid LAN address")?.parse()?;
+            let config = tls::configure(&dir, addr).await?;
+            let lan = Router::new()
+                .route("/health", get(|| async { "ok" }))
+                .route("/api/v1/metrics", post(remote))
+                .route("/api/v1/pair", post(registry::pair))
+                .layer(DefaultBodyLimit::max(16384))
+                .layer(middleware::from_fn_with_state(db.clone(), limit_lan))
+                .with_state(db);
+            let server = axum_server::bind_rustls(std::net::SocketAddr::V4(addr), config)
+                .serve(lan.into_make_service_with_connect_info::<std::net::SocketAddr>());
+            tokio::select! {r=local=>r?,r=server=>r?}
+        } else {
+            local.await?;
+        }
+        Ok::<(), Error>(())
+    };
+    tokio::select! {r=serve=>r?,_=shutdown=>{}}
+    history.shutdown().await;
     Ok(())
 }
 fn heartbeat(headers: &HeaderMap) -> Option<Duration> {
