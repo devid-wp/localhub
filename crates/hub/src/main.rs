@@ -69,22 +69,71 @@ impl Database {
     }
 }
 type Store = Arc<RwLock<Database>>;
+fn bearer(headers: &HeaderMap) -> Option<&[u8]> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let token = values.next()?.as_bytes().strip_prefix(b"Bearer ")?;
+    values.next().is_none().then_some(token)
+}
+
+async fn limit_lan(
+    State(db): State<Store>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if !matches!(peer.ip(),std::net::IpAddr::V4(ip) if ip.is_private()||ip.is_loopback()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !db.write().await.registry.allow_peer(peer.ip()) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    Ok(next.run(req).await)
+}
+async fn remote(
+    State(db): State<Store>,
+    headers: HeaderMap,
+    Json(snapshot): Json<Snapshot>,
+) -> StatusCode {
+    let mut db = db.write().await;
+    let supplied = bearer(&headers).map(localhub_core::fingerprint);
+    let authenticated = supplied.is_some_and(|hash| {
+        db.registry
+            .tokens
+            .get(&snapshot.device_id)
+            .is_some_and(|expected| bool::from(expected.as_bytes().ct_eq(hash.as_bytes())))
+    });
+    if !authenticated {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if db
+        .entries
+        .get(&snapshot.device_id)
+        .is_some_and(|e| snapshot.sampled_at_ms <= e.snapshot.sampled_at_ms)
+    {
+        return StatusCode::CONFLICT;
+    }
+    // Keep the credential check and insertion under one lock so revocation cannot race them.
+    record(&mut db, headers, snapshot)
+}
 async fn submit(
     State(db): State<Store>,
     headers: HeaderMap,
     Json(snapshot): Json<Snapshot>,
 ) -> StatusCode {
+    let mut db = db.write().await;
+    if db.registry.tokens.contains_key(&snapshot.device_id) {
+        return StatusCode::FORBIDDEN;
+    }
+    record(&mut db, headers, snapshot)
+}
+fn record(db: &mut Database, headers: HeaderMap, snapshot: Snapshot) -> StatusCode {
     let Some(timeout) = heartbeat(&headers) else {
         return StatusCode::BAD_REQUEST;
     };
     if !snapshot.valid() || now_ms().saturating_sub(snapshot.sampled_at_ms) > 60000 {
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
-    let mut db = db.write().await;
-    if db.registry.tokens.contains_key(&snapshot.device_id) {
-        return StatusCode::FORBIDDEN;
-    }
-    if db.len() >= 256 && !db.entries.contains_key(&snapshot.device_id) {
+    if db.len() >= 256 && !db.ids().contains(&snapshot.device_id) {
         return StatusCode::INSUFFICIENT_STORAGE;
     }
     db.entries.insert(
@@ -118,12 +167,12 @@ async fn authorize(
     if !db.write().await.registry.owner.allow(600) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    let mut headers = req.headers().get_all(AUTHORIZATION).iter();
-    let supplied = headers
-        .next()
-        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if headers.next().is_some() || !bool::from(token.as_bytes().ct_eq(supplied)) {
+    let supplied = bearer(req.headers()).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !bool::from(
+        token
+            .as_bytes()
+            .ct_eq(localhub_core::fingerprint(supplied).as_bytes()),
+    ) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(next.run(req).await)
@@ -141,7 +190,10 @@ fn app(token: String, db: Store) -> Router {
         )
         .layer(DefaultBodyLimit::max(16384))
         .route_layer(middleware::from_fn_with_state(
-            (Arc::new(token), db.clone()),
+            (
+                Arc::new(localhub_core::fingerprint(token.as_bytes())),
+                db.clone(),
+            ),
             authorize,
         ))
         .route("/health", get(|| async { "ok" }))
@@ -172,11 +224,13 @@ async fn main() -> Result<(), Error> {
         let config = tls::configure(&dir, addr).await?;
         let lan = Router::new()
             .route("/health", get(|| async { "ok" }))
+            .route("/api/v1/metrics", post(remote))
             .route("/api/v1/pair", post(registry::pair))
             .layer(DefaultBodyLimit::max(16384))
+            .layer(middleware::from_fn_with_state(db.clone(), limit_lan))
             .with_state(db);
         let server = axum_server::bind_rustls(std::net::SocketAddr::V4(addr), config)
-            .serve(lan.into_make_service());
+            .serve(lan.into_make_service_with_connect_info::<std::net::SocketAddr>());
         tokio::select! {r=local=>r?,r=server=>r?}
     } else {
         local.await?;

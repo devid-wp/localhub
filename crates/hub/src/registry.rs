@@ -19,7 +19,7 @@ pub struct Registry {
     codes: Vec<(String, Instant)>,
     pub pairing: Budget,
     pub owner: Budget,
-    pub agents: Budget,
+    agents: BTreeMap<std::net::IpAddr, Budget>,
 }
 pub struct Budget {
     start: Instant,
@@ -49,6 +49,16 @@ fn secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 impl Registry {
+    pub fn allow_peer(&mut self, ip: std::net::IpAddr) -> bool {
+        if self.agents.len() >= 512 && !self.agents.contains_key(&ip) {
+            self.agents
+                .retain(|_, b| b.start.elapsed() < Duration::from_secs(60));
+            if self.agents.len() >= 512 {
+                return false;
+            }
+        }
+        self.agents.entry(ip).or_default().allow(180)
+    }
     pub fn load(path: PathBuf) -> Result<Self, Error> {
         let tokens = if path.try_exists()? {
             serde_json::from_slice(&private_read(&path)?)?
@@ -61,7 +71,7 @@ impl Registry {
             codes: vec![],
             pairing: Budget::default(),
             owner: Budget::default(),
-            agents: Budget::default(),
+            agents: BTreeMap::new(),
         })
     }
     fn save(&mut self, next: BTreeMap<Uuid, String>) -> Result<(), StatusCode> {

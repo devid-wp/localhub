@@ -11,8 +11,31 @@ fn retry(failures: u32) -> Duration {
     Duration::from_secs((1u64 << failures.min(5)).min(30))
 }
 async fn run(id: Uuid) -> Result<(), Error> {
-    let url = format!("http://{}/api/v1/metrics", localhub_core::address()?);
-    let token = localhub_core::token()?;
+    let path = localhub_core::private_dir("agent")?.join("enrollment.json");
+    let (client, url, token) = if path.try_exists()? {
+        let enrollment: localhub_agent::transport::Enrollment =
+            serde_json::from_slice(&localhub_core::private_read(&path)?)?;
+        if enrollment.device_id != id {
+            return Err("device-id does not match enrollment".into());
+        }
+        let client = localhub_agent::transport::tls(&enrollment.origin, &enrollment.ca).await?;
+        (
+            client,
+            format!("{}/api/v1/metrics", enrollment.origin),
+            enrollment.token,
+        )
+    } else {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(4))
+            .build()?;
+        (
+            client,
+            format!("http://{}/api/v1/metrics", localhub_core::address()?),
+            localhub_core::token()?,
+        )
+    };
     let seconds = match env::var("LOCALHUB_INTERVAL_SECS") {
         Ok(v) => v.parse::<u64>()?,
         Err(env::VarError::NotPresent) => 3,
@@ -21,11 +44,7 @@ async fn run(id: Uuid) -> Result<(), Error> {
     if !(1..=86400).contains(&seconds) {
         return Err("interval must be 1..=86400 seconds".into());
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(4))
-        .build()?;
+
     let mut failures = 0u32;
     loop {
         let start = Instant::now();
