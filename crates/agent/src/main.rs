@@ -1,3 +1,5 @@
+mod clipboard;
+
 use localhub_agent::{device_id, snapshot};
 use localhub_core::Error;
 use std::{env, time::Duration};
@@ -167,12 +169,20 @@ async fn run(id: Uuid) -> Result<(), Error> {
 async fn main() -> Result<(), Error> {
     let mut args = env::args_os().skip(1);
     let cmd = args.next();
+    if cmd.as_deref().and_then(|arg| arg.to_str()) == Some("clipboard") {
+        let args = args
+            .map(|arg| arg.into_string().map_err(|_| "invalid argument"))
+            .collect::<Result<Vec<_>, _>>()?;
+        return clipboard::run(device_id(localhub_core::state_dir()?)?, &args).await;
+    }
     let Some(cmd @ ("snapshot" | "run" | "pair" | "doctor" | "check" | "relocate")) = cmd
         .as_deref()
         .and_then(|s| s.to_str())
         .filter(|_| args.next().is_none())
     else {
-        return Err("usage: localhub-agent snapshot|run|pair|doctor|check|relocate".into());
+        return Err(
+            "usage: localhub-agent snapshot|run|pair|doctor|check|relocate|clipboard".into(),
+        );
     };
     let id = device_id(localhub_core::state_dir()?)?;
     if cmd == "check" {

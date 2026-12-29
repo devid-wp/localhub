@@ -4,10 +4,15 @@ set -euo pipefail
 umask 077
 die() { printf '%s\n' "$1" >&2; exit 1; }
 role=${1:-}
-case $role in hub|agent) ;; *) die 'Usage: localhub hub|agent status|health|logs|check|restart|start|stop|COMMAND' ;; esac
+case $role in hub|agent|clipboard) ;; *) die 'Usage: localhub hub|agent status|health|logs|check|restart|start|stop|COMMAND or localhub clipboard COMMAND' ;; esac
 shift
-action=${1:-status}
-if (($#)); then shift; fi
+if [[ $role == clipboard ]]; then
+    role=agent
+    action=clipboard
+else
+    action=${1:-status}
+    if (($#)); then shift; fi
+fi
 unit=localhub-$role.service
 case $action in
     status|restart|start|stop) exec systemctl --user --no-pager "$action" "$unit" ;;

@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-localhub-core.workspace = true
+localhub-core = { workspace = true, features = ["clipboard-client"] }
 uuid.workspace = true
 serde_json.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json","rustls-tls-manual-roots"] }
 rustix = { version = "1", features = ["fs","param"] }
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "io-util"] }
 serde.workspace=true
 rpassword="7"

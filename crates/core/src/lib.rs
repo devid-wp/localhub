@@ -208,3 +208,6 @@ pub use advanced::*;
 pub mod viewer_qr;
 
 pub mod clipboard;
+
+#[cfg(feature = "clipboard-client")]
+pub mod clipboard_client;
