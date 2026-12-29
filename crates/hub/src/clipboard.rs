@@ -200,7 +200,7 @@ impl Database {
         }
     }
 
-    fn clip_granted(&self, peer: Peer) -> bool {
+    pub(super) fn clip_granted(&self, peer: Peer) -> bool {
         self.clipboard
             .grants
             .get(&peer)

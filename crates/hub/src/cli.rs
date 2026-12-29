@@ -170,8 +170,18 @@ pub async fn admin(args: &[String]) -> Result<(), Error> {
     let base = format!("http://{}", localhub_core::address()?);
     let api = format!("{base}/api/v1/devices");
     let client = client().build()?;
-    const USAGE: &str = "usage: localhub-hub [doctor|status|metrics UUID|history UUID [STEP]|code|list|revoke UUID|viewer-code|viewer-qr|viewer-list|viewer-revoke UUID|clipboard-list|clipboard-grant KIND UUID|clipboard-revoke KIND UUID]";
+    const USAGE: &str = "usage: localhub-hub [doctor|status|metrics UUID|history UUID [STEP]|code|list|revoke UUID|viewer-code|viewer-qr|viewer-list|viewer-revoke UUID|clipboard-list|clipboard-grant KIND UUID|clipboard-revoke KIND UUID|inventory|inspect UUID|rename UUID NAME|forget UUID]";
     let request = match args {
+        [cmd] if cmd == "inventory" => client.get(format!("{base}/api/v1/registry")),
+        [cmd, id] if cmd == "inspect" => {
+            client.get(format!("{base}/api/v1/registry/{}", id.parse::<Uuid>()?))
+        }
+        [cmd, id, name] if cmd == "rename" => client
+            .post(format!("{base}/api/v1/registry/{}", id.parse::<Uuid>()?))
+            .json(&serde_json::json!({"name":name})),
+        [cmd, id] if cmd == "forget" => {
+            client.delete(format!("{base}/api/v1/registry/{}", id.parse::<Uuid>()?))
+        }
         [cmd] if cmd == "clipboard-list" => client.get(format!("{base}/admin/clipboard")),
         [cmd, kind, id] if matches!(cmd.as_str(), "clipboard-grant" | "clipboard-revoke") => {
             let kind: localhub_core::clipboard::Kind = kind.parse()?;
@@ -219,6 +229,12 @@ pub async fn admin(args: &[String]) -> Result<(), Error> {
             for record in response.json::<Vec<Value>>().await? {
                 status(&record)?
             }
+        }
+        "inventory" | "inspect" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&response.json::<Value>().await?)?
+            );
         }
         "clipboard-list" => {
             for item in response

@@ -1,5 +1,6 @@
 mod cli;
 mod clipboard;
+mod devices;
 mod history;
 mod registry;
 mod tls;
@@ -45,6 +46,7 @@ struct Database {
     lan: Option<std::net::SocketAddrV4>,
     history: history::History,
     entries: BTreeMap<Uuid, Entry>,
+    records: devices::Records,
     registry: registry::Registry,
     viewers: viewers::Viewers,
     clipboard: clipboard::Clipboard,
@@ -136,7 +138,12 @@ async fn submit(
     Json(snapshot): Json<Snapshot>,
 ) -> StatusCode {
     let mut db = db.write().await;
-    if db.registry.tokens.contains_key(&snapshot.device_id) {
+    if db.registry.tokens.contains_key(&snapshot.device_id)
+        || db
+            .records
+            .get(&snapshot.device_id)
+            .is_some_and(|r| r.kind == devices::Kind::Revoked)
+    {
         return StatusCode::FORBIDDEN;
     }
     record(&mut db, headers, snapshot)
@@ -152,6 +159,19 @@ fn record(db: &mut Database, headers: HeaderMap, snapshot: Snapshot) -> StatusCo
         return StatusCode::INSUFFICIENT_STORAGE;
     }
     let at = now_ms();
+    let id = snapshot.device_id;
+    let kind = if db.registry.tokens.contains_key(&id) {
+        devices::Kind::Paired
+    } else {
+        devices::Kind::Local
+    };
+    let mut record = db
+        .records
+        .get(&id)
+        .cloned()
+        .unwrap_or_else(|| devices::Record::new(kind, at));
+    record.observe(&snapshot, at);
+    db.update_record(id, record);
     db.history.record(&snapshot, at);
     db.entries.insert(
         snapshot.device_id,
@@ -201,6 +221,13 @@ fn app(token: String, db: Store) -> Router {
         .route("/api/v1/devices/{id}", get(device))
         .route("/api/v1/devices/{id}/history", get(history::query))
         .route("/admin/history", get(history::status))
+        .route("/api/v1/registry", get(devices::list))
+        .route(
+            "/api/v1/registry/{id}",
+            get(devices::inspect)
+                .post(devices::rename)
+                .delete(devices::forget),
+        )
         .route("/admin/clipboard", get(clipboard::grants))
         .route(
             "/admin/clipboard/{kind}/{id}",
@@ -276,11 +303,16 @@ async fn main() -> Result<(), Error> {
         return Ok(());
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let history = history::History::start(dir.join("history.sqlite3"))?;
+    let (history, mut records) = history::History::start(dir.join("history.sqlite3")).await?;
+    devices::reconcile(&mut records, registry.tokens.keys().copied());
+    for (&id, record) in &records {
+        history.queue_device(id, record.clone());
+    }
     let db = Arc::new(RwLock::new(Database {
         lan,
         history: history.clone(),
         entries: BTreeMap::new(),
+        records,
         registry,
         viewers,
         clipboard,

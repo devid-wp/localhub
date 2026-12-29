@@ -135,6 +135,14 @@ pub async fn revoke(
     next.remove(&id).ok_or(StatusCode::NOT_FOUND)?;
     db.registry.save(next)?;
     db.entries.remove(&id);
+    let mut record = db.records.remove(&id).unwrap_or_else(|| {
+        super::devices::Record::new(super::devices::Kind::Paired, localhub_core::now_ms())
+    });
+    record.retire();
+    db.update_record(id, record.clone());
+    // The credential change is already durable in the rollback-compatible store.
+    // Retain the queued SQLite update if storage is temporarily unavailable.
+    let _ = db.history.edit_device(id, Some(record)).await;
     db.clipboard.remove_peer(localhub_core::clipboard::Peer {
         kind: localhub_core::clipboard::Kind::Agent,
         id,
@@ -171,6 +179,14 @@ pub async fn pair(
     let mut next = db.registry.tokens.clone();
     next.insert(device_id, fingerprint(token.as_bytes()));
     db.registry.save(next)?;
+    let mut record = db.records.remove(&device_id).unwrap_or_else(|| {
+        super::devices::Record::new(super::devices::Kind::Paired, localhub_core::now_ms())
+    });
+    record.kind = super::devices::Kind::Paired;
+    db.update_record(device_id, record.clone());
+    // The credential change is already durable in the rollback-compatible store.
+    // Retain the queued SQLite update if storage is temporarily unavailable.
+    let _ = db.history.edit_device(device_id, Some(record)).await;
     Ok(token)
 }
 

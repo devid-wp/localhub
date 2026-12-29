@@ -1,5 +1,8 @@
 //! Single writer for both resolutions. No SQLite calls run on the HTTP runtime.
-use super::Store;
+use super::{
+    Store,
+    devices::{self, Record, Records},
+};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -12,7 +15,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -312,11 +315,24 @@ fn open(path: &std::path::Path) -> Result<Connection, Error> {
     db.execute_batch("PRAGMA cache_size=-512;
 CREATE TABLE IF NOT EXISTS aggregates(device TEXT,step INTEGER,at INTEGER,data TEXT NOT NULL,PRIMARY KEY(device,step,at)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS expiry ON aggregates(step,at);")?;
+    devices::migrate(&db)?;
     Ok(db)
 }
+
+#[cfg(test)]
 fn flush(
     db: &mut Connection,
     pending: &mut Pending,
+    config: Config,
+    now: u64,
+) -> Result<(), Error> {
+    flush_all(db, pending, &Records::new(), config, now)
+}
+
+fn flush_all(
+    db: &mut Connection,
+    pending: &mut Pending,
+    records: &Records,
     config: Config,
     now: u64,
 ) -> Result<(), Error> {
@@ -349,6 +365,12 @@ fn flush(
         )?;
     }
 
+    for (&id, record) in records {
+        devices::write_sample(&tx, id, record)?;
+    }
+    if !records.is_empty() {
+        devices::prune(&tx)?;
+    }
     tx.commit()?;
     pending.clear();
     Ok(())
@@ -357,6 +379,7 @@ fn flush(
 enum Message {
     Sample(Uuid, u64, Values),
     Read(Uuid, Window, oneshot::Sender<Result<Vec<Point>, Error>>),
+    Edit(Uuid, Option<Record>, oneshot::Sender<Result<(), Error>>),
     Shutdown(oneshot::Sender<()>),
 }
 #[derive(Clone)]
@@ -365,48 +388,66 @@ pub struct History {
     config: Config,
     healthy: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
+    dirty: Arc<Mutex<Records>>,
 }
 impl History {
     pub fn validate_config() -> Result<(), Error> {
         Config::load().map(|_| ())
     }
-    pub fn start(path: PathBuf) -> Result<Self, Error> {
+    pub async fn start(path: PathBuf) -> Result<(Self, Records), Error> {
         let config = Config::load()?;
         let (tx, rx) = mpsc::sync_channel(512);
         let healthy = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
+        let dirty = Arc::new(Mutex::new(Records::new()));
+        let (startup_tx, startup_rx) = oneshot::channel();
         let instance = Self {
             tx,
             config,
             healthy: healthy.clone(),
             dropped: dropped.clone(),
+            dirty: dirty.clone(),
         };
         std::thread::Builder::new()
             .name("history".into())
             .spawn(move || {
-                let mut db = None;
+                let startup = open(&path).and_then(|db| Ok((devices::load(&db)?, db)));
+                let mut db = match startup {
+                    Ok((rows, db)) => {
+                        let _ = startup_tx.send(rows);
+                        Some(db)
+                    }
+                    Err(_) => {
+                        let _ = startup_tx.send(Records::new());
+                        None
+                    }
+                };
                 let mut data = Buffers::default();
                 let mut next = Instant::now();
                 loop {
                     if Instant::now() >= next {
+                        let records = std::mem::take(&mut *dirty.lock().unwrap());
                         let result = (|| -> Result<(), Error> {
                             if db.is_none() {
                                 let connection = open(&path)?;
-                                connection.execute(
-                                    "DELETE FROM aggregates WHERE step NOT IN (?,?)",
-                                    params![config.tiers[0].0 as i64, config.tiers[1].0 as i64],
-                                )?;
                                 db = Some(connection)
                             }
-                            flush(
+                            flush_all(
                                 db.as_mut().ok_or("database unavailable")?,
                                 &mut data.pending,
+                                &records,
                                 config,
                                 now_ms(),
                             )
                         })();
                         let was_healthy = healthy.swap(result.is_ok(), Ordering::Relaxed);
                         if result.is_err() {
+                            let mut incoming = dirty.lock().unwrap();
+                            for (id, record) in records {
+                                if incoming.len() < 768 {
+                                    incoming.entry(id).or_insert(record);
+                                }
+                            }
                             if was_healthy || db.is_none() {
                                 eprintln!("History storage unavailable. Retrying at next batch.")
                             }
@@ -427,11 +468,29 @@ impl History {
                             }
                             let _ = reply.send(result);
                         }
+                        Ok(Message::Edit(id, record, reply)) => {
+                            let result = (|| -> Result<(), Error> {
+                                let db = db.as_ref().ok_or("registry storage unavailable")?;
+                                if let Some(record) = record {
+                                    devices::write(db, id, &record)?;
+                                } else {
+                                    db.execute(
+                                        "DELETE FROM device_registry WHERE id=?",
+                                        [id.to_string()],
+                                    )?;
+                                }
+                                dirty.lock().unwrap().remove(&id);
+                                Ok(())
+                            })();
+                            let _ = reply.send(result);
+                        }
                         Ok(Message::Shutdown(reply)) => {
-                            if let Some(mut db) = db
-                                && flush(&mut db, &mut data.pending, config, now_ms()).is_err()
-                            {
-                                eprintln!("Final history batch failed")
+                            let records = std::mem::take(&mut *dirty.lock().unwrap());
+                            if db.or_else(|| open(&path).ok()).is_none_or(|mut db| {
+                                flush_all(&mut db, &mut data.pending, &records, config, now_ms())
+                                    .is_err()
+                            }) {
+                                eprintln!("Final history or registry batch failed");
                             }
                             let _ = reply.send(());
                             break;
@@ -441,8 +500,27 @@ impl History {
                     }
                 }
             })?;
-        Ok(instance)
+        Ok((instance, startup_rx.await?))
     }
+
+    pub fn queue_device(&self, id: Uuid, record: Record) {
+        let mut dirty = self.dirty.lock().unwrap();
+        if dirty.len() < 768 || dirty.contains_key(&id) {
+            dirty.insert(id, record);
+        } else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub async fn edit_device(&self, id: Uuid, record: Option<Record>) -> Result<(), StatusCode> {
+        let (tx, rx) = oneshot::channel();
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        self.tx
+            .try_send(Message::Edit(id, record, tx))
+            .map_err(|_| unavailable)?;
+        rx.await.map_err(|_| unavailable)?.map_err(|_| unavailable)
+    }
+
     pub fn record(&self, s: &Snapshot, at: u64) {
         if self
             .tx
