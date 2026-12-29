@@ -1,0 +1,5 @@
+{
+  "identifier": "monitor",
+  "windows": ["main"],
+  "permissions": []
+}

@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "localhub-mobile"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "localhub_mobile"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = { version = "2", default-features = false, features = ["wry"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+strip = true
+lto = "thin"

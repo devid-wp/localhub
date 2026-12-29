@@ -1,0 +1,6 @@
+**/target/
+/src-tauri/gen/
+*.apk
+*.aab
+*.jks
+*.keystore
