@@ -157,3 +157,37 @@ or pending buffer fills, samples can be dropped from history while live
 submissions continue. The authenticated hub doctor reports this counter
 since startup. Historical rows persist through revocation until retention
 expires. See [storage settings](README.md#storage-and-sampling).
+
+## Mobile viewer access
+
+The LAN HTTPS listener exposes a separate read-only viewer API. The
+existing agent enrollment and upload paths and loopback owner API retain
+their original scope.
+
+| Listener | Method and path | Access |
+| --- | --- | --- |
+| Loopback | `POST /admin/viewer-code` | Owner bearer token |
+| Loopback | `GET /admin/viewers` | Owner bearer token |
+| Loopback | `DELETE /admin/viewers/{id}` | Owner bearer token |
+| LAN HTTPS | `POST /mobile/v1/pair` | Single-use viewer code |
+| LAN HTTPS | `HEAD /mobile/v1/session` | Viewer bearer token |
+| LAN HTTPS | `GET /mobile/v1/devices` | Viewer bearer token |
+| LAN HTTPS | `GET /mobile/v1/devices/{id}` | Viewer bearer token |
+| LAN HTTPS | `GET /mobile/v1/devices/{id}/history` | Viewer bearer token |
+
+Viewer codes begin with `lhvc_`, expire five minutes after issue, and are
+stored in memory until consumed or expired. Pairing accepts a JSON body
+with `code` and `label`. A successful response returns the viewer bearer
+token as text with `Cache-Control: no-store`. The hub persists a credential
+hash, viewer ID, label and enrollment time in its private state directory.
+The owner listing omits the credential and its hash.
+
+The overview returns a compact list with device IDs, hostnames, heartbeat
+status, last seen time, CPU, memory, primary graphics/VRAM, temperature,
+battery and network rates. Device details use the native device JSON
+format. Viewer history uses the same query parameters, limits and
+aggregates as the owner history endpoint for devices known to the hub.
+Agent and owner credentials do not authorize viewer reads. Viewer
+credentials do not authorize agent uploads or owner operations. Revocation
+applies to subsequent requests on existing connections. The existing LAN
+per-peer limits apply, with a separate budget for viewer pairing attempts.

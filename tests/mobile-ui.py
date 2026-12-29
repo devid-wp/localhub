@@ -1,0 +1,176 @@
+"""Run the bundled frontend in headless Firefox with labeled test fixtures.
+
+Usage: python3 tests/mobile-ui.py /path/to/geckodriver
+"""
+import functools
+import http.server
+import json
+import pathlib
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path == "/phone.html":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b'<iframe id="phone" width="320" height="640" src="/"></iframe>')
+        else:
+            super().do_GET()
+
+
+def until(check, timeout=12):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(0.05)
+    raise AssertionError("Timed out waiting for a browser assertion")
+
+
+def run(driver):
+    web = pathlib.Path(__file__).resolve().parents[1] / "apps/mobile/web"
+    content = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", 0), functools.partial(Handler, directory=str(web))
+    )
+    threading.Thread(target=content.serve_forever, daemon=True).start()
+    with socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        address = port.getsockname()[1]
+    browser = subprocess.Popen(
+        [driver, "--port", str(address)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    session = None
+
+    def wd(path, method="GET", payload=None):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{address}{path}",
+            data=json.dumps(payload).encode() if payload is not None else None,
+            headers={"Content-Type": "application/json"},
+            method=method,
+        )
+        with urllib.request.urlopen(req, timeout=20) as response:
+            return json.load(response)["value"]
+
+    def ready():
+        try:
+            return wd("/status")["ready"]
+        except OSError:
+            return False
+
+    try:
+        until(ready)
+        session = wd("/session", "POST", {"capabilities": {
+            "alwaysMatch": {"browserName": "firefox", "moz:firefoxOptions": {"args": ["-headless"]}}
+        }})["sessionId"]
+        prefix = "/session/" + session
+
+        def js(script, *args, asynchronous=False):
+            mode = "async" if asynchronous else "sync"
+            return wd(prefix + "/execute/" + mode, "POST", {"script": script, "args": args})
+
+        wd(prefix + "/url", "POST", {"url": f"http://127.0.0.1:{content.server_port}/phone.html"})
+        frame = wd(prefix + "/element", "POST", {"using": "css selector", "value": "#phone"})
+        wd(prefix + "/frame", "POST", {"id": frame})
+        result = js("""
+            const done = arguments[0];
+            import('/monitor.js').then(({startMonitor}) => {
+              const banner = document.createElement('p');
+              banner.textContent = 'TEST FIXTURE – simulated telemetry';
+              document.body.prepend(banner);
+              const id = 'a98b778e-b478-4f65-ba91-9c7372915180';
+              window.fixture = { calls: 0, offline: false, lost: false, revoked: false };
+              const state = window.fixture;
+              function check() {
+                state.calls++;
+                if (state.lost) throw 'unreachable';
+                if (state.revoked) throw 'unauthorized';
+              }
+              startMonitor({
+                load: async () => null,
+                enroll: async () => 'https://127.0.0.1:8788',
+                logout: async () => {},
+                reconnect: async () => 'https://127.0.0.1:8788',
+                devices: async () => {
+                  check();
+                  return [{device_id:id, online:!state.offline, hostname:'Test node',
+                           cpu_percent:27, last_seen_ms:Date.now()}];
+                },
+                device: async () => {
+                  check();
+                  return {device_id:id, online:!state.offline, last_seen_ms:Date.now(),
+                          snapshot: {hostname:'Test node', uptime_seconds:3600,
+                                     advanced:{cores:[{id:0,percent:12}]}}};
+                },
+                history: async () => [
+                  {at_ms:Date.now()-60000,mean:{cpu_percent:32}},
+                  {at_ms:Date.now(),mean:{cpu_percent:19}}
+                ]
+              });
+              done(true);
+            }).catch(error => done(String(error)));
+        """, asynchronous=True)
+        assert result is True, result
+        until(lambda: js("return !document.querySelector('#setup').hidden"))
+        assert js("return innerWidth === 320 && document.documentElement.scrollWidth === 320")
+        js("document.querySelector('#enrollment').dispatchEvent(new Event('submit', {cancelable:true}))")
+        until(lambda: js("return document.querySelector('.card-name')?.textContent === 'Test node'"))
+        assert js("return document.querySelector('.card').textContent.includes('N/A')")
+        js("""
+          window.firstCard = document.querySelector('.card');
+          fixture.offline = true;
+          document.querySelector('#refresh').click();
+        """)
+        until(lambda: js("return document.querySelector('.card .pill').textContent === 'Offline'"))
+        assert js("return window.firstCard === document.querySelector('.card')")
+        js("document.querySelector('.card').click()")
+        until(lambda: js("return document.querySelector('#history-note').textContent.startsWith('Hub aggregates')"))
+        assert js("return document.querySelector('#advanced').textContent.includes('Core 0')")
+        assert js("""
+          const canvas = document.querySelector('#graphs canvas');
+          return canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height)
+            .data.some((value, index) => index % 4 === 3 && value !== 0);
+        """)
+        assert js("return document.documentElement.scrollWidth === 320")
+        js("history.back()")
+        until(lambda: js("return !document.querySelector('#overview').hidden"))
+        js("""
+          window.dispatchEvent(new Event('localhub-pause'));
+          window.lastPollCount = fixture.calls;
+        """)
+        time.sleep(3.3)
+        assert js("return fixture.calls === lastPollCount")
+        js("fixture.lost = true; window.dispatchEvent(new Event('localhub-resume'))")
+        until(lambda: js("return document.querySelector('#status').textContent === 'Reconnecting'"))
+        js("fixture.lost = false")
+        until(lambda: js("return document.querySelector('#status').textContent === 'Connected'"))
+        js("document.querySelector('#tab-connection').click()")
+        until(lambda: js("return !document.querySelector('#settings').hidden"))
+        assert js("return document.querySelector('#relocate input').value === 'https://127.0.0.1:8788'")
+        js("fixture.revoked = true")
+        until(lambda: js("return !document.querySelector('#setup').hidden"))
+        assert js("return document.querySelector('#notice').textContent.includes('Viewer access ended')")
+        print("Firefox at 320 CSS px passed fixture rendering, refresh, back, pause, recovery and revocation")
+    finally:
+        if session:
+            try:
+                wd("/session/" + session, "DELETE")
+            except OSError:
+                pass
+        browser.terminate()
+        browser.wait(timeout=10)
+        content.shutdown()
+        content.server_close()
+
+
+if __name__ == "__main__":
+    run(sys.argv[1])

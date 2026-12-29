@@ -3,7 +3,10 @@ set -euo pipefail
 umask 077
 tmp=$(mktemp -d)
 cleanup() {
-    for pid in ${agent:-} ${hub:-}; do kill "$pid" 2>/dev/null || true; done
+    for pid in ${agent:-} ${hub:-}; do
+        kill -CONT "$pid" 2>/dev/null || true
+        kill "$pid" 2>/dev/null || true
+    done
     wait || true
     rm -rf -- "$tmp"
 }
@@ -54,7 +57,7 @@ jq -r '"Authorization: Bearer "+.token' "$tmp/agent/localhub/agent/enrollment.js
 printf '{"device_id":"%s","code":"%s"}' "$id" "$code" |
     status -H 'Content-Type: application/json' --data-binary @- "$url/api/v1/pair" > "$tmp/agent-pair-status"
 [[ $(cat "$tmp/agent-pair-status") == 401 ]]
-if request -f "$api/devices" >/dev/null 2>&1; then exit 1; fi
+[[ $(status "$api/devices") == 401 ]]
 viewer=$(pair "$code" -f)
 [[ $(pair "$code" -o /dev/null -w '%{http_code}') == 401 ]]
 printf 'Authorization: Bearer %s\n' "$viewer" > "$tmp/viewer"
@@ -77,6 +80,16 @@ XDG_STATE_HOME="$tmp/agent" "$A" run & agent=$!
 wait_for is_online
 view "$api/devices/$id" | jq -e '.online and .snapshot.version == 1' >/dev/null
 view "$api/devices/$id/history?step=0&limit=120" | jq -e 'length > 0' >/dev/null
+if [[ ${LOCALHUB_TEST_MOBILE:-} == 1 ]]; then
+    openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 \
+        -subj '/CN=Untrusted test CA' -days 1 -keyout "$tmp/wrong.key" \
+        -outform DER -out "$tmp/wrong.der" 2>/dev/null
+    VIEWER_TEST_ORIGIN=$url VIEWER_TEST_CA=$ca VIEWER_TEST_WRONG_CA=$tmp/wrong.der \
+        VIEWER_TEST_DEVICE=$id VIEWER_TEST_HUB_PID=$hub VIEWER_TEST_AGENT_PID=$agent \
+        VIEWER_TEST_HUB_BIN=$PWD/$H CARGO_TARGET_DIR="$PWD/target/mobile-client" \
+        cargo test --locked --offline --manifest-path apps/mobile/client/Cargo.toml \
+        --test live -- --ignored --nocapture
+fi
 kill "$agent"; wait "$agent"; agent=
 wait_for is_offline
 stop

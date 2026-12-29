@@ -4,6 +4,9 @@ Linux telemetry over loopback HTTP with optional private LAN HTTPS. Requires a c
 with Cargo, a C compiler for ring, a native linker, pkg-config and SQLite 3
 development files. Check SQLite discovery with `pkg-config --modversion sqlite3`. Runs as your user. No cloud service is involved.
 
+The Android monitor pairs over LAN HTTPS with a dedicated read-only viewer
+credential. See the [Android build and pairing guide](apps/mobile/README.md).
+
 ## Native installation and background services
 
 See [Native deployment](DEPLOYMENT.md) for the CachyOS laptop hub, Arch
