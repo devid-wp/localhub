@@ -4,7 +4,7 @@ use super::{
     registry::{Budget, secret},
 };
 use axum::{
-    Json,
+    Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
@@ -147,6 +147,18 @@ impl Viewers {
     }
 }
 
+pub fn routes() -> Router<Store> {
+    use axum::routing::{get, head, post};
+    Router::new()
+        .route("/devices", get(devices))
+        .route("/registry", get(inventory))
+        .route("/devices/{id}", get(device))
+        .route("/devices/{id}/history", get(history))
+        .route("/pair", post(pair))
+        .route("/session", head(session))
+        .route("/events", get(crate::events::viewer))
+}
+
 pub async fn session(State(db): State<Store>, headers: HeaderMap) -> StatusCode {
     if db.read().await.viewers.authorized(&headers) {
         StatusCode::NO_CONTENT
@@ -173,7 +185,11 @@ pub struct Overview {
 }
 
 impl Overview {
-    fn from_snapshot(device_id: Uuid, entry: Option<&super::Entry>, now: Duration) -> Self {
+    pub(super) fn from_snapshot(
+        device_id: Uuid,
+        entry: Option<&super::Entry>,
+        now: Duration,
+    ) -> Self {
         let s = entry.map(|e| &e.snapshot);
         let a = s.and_then(|s| s.advanced.as_ref());
         let gpu = a.and_then(|a| a.graphics.as_ref()).and_then(|g| g.first());
@@ -215,6 +231,23 @@ impl Overview {
             tx_bps: total(|i| i.tx_bps),
         }
     }
+}
+
+async fn inventory(
+    State(db): State<Store>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    let db = db.read().await;
+    if !db.viewers.authorized(&headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let now = boottime();
+    let items: Vec<_> = db
+        .ids()
+        .into_iter()
+        .map(|id| db.public_inventory_item(id, now))
+        .collect();
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(items)))
 }
 
 pub async fn devices(

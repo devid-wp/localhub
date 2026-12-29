@@ -143,6 +143,7 @@ pub async fn revoke(
     // The credential change is already durable in the rollback-compatible store.
     // Retain the queued SQLite update if storage is temporarily unavailable.
     let _ = db.history.edit_device(id, Some(record)).await;
+    db.events.publish(crate::events::Change::OwnerRegistry(id));
     db.clipboard.remove_peer(localhub_core::clipboard::Peer {
         kind: localhub_core::clipboard::Kind::Agent,
         id,
@@ -187,6 +188,7 @@ pub async fn pair(
     // The credential change is already durable in the rollback-compatible store.
     // Retain the queued SQLite update if storage is temporarily unavailable.
     let _ = db.history.edit_device(device_id, Some(record)).await;
+    db.events.publish(crate::events::Change::Device(device_id));
     Ok(token)
 }
 

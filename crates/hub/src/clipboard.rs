@@ -280,6 +280,9 @@ pub async fn grant(
     next.insert(peer, hash);
     db.clipboard.save(&next)?;
     db.clipboard.grants = next;
+    if kind == Kind::Agent {
+        db.events.publish(crate::events::Change::OwnerRegistry(id));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -293,6 +296,9 @@ pub async fn revoke(
     next.remove(&peer).ok_or(StatusCode::NOT_FOUND)?;
     db.clipboard.save(&next)?;
     db.clipboard.remove_peer(peer);
+    if kind == Kind::Agent {
+        db.events.publish(crate::events::Change::OwnerRegistry(id));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

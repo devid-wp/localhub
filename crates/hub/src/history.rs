@@ -391,6 +391,10 @@ pub struct History {
     dirty: Arc<Mutex<Records>>,
 }
 impl History {
+    pub fn ready(&self) -> bool {
+        self.healthy.load(Ordering::Relaxed)
+    }
+
     pub fn validate_config() -> Result<(), Error> {
         Config::load().map(|_| ())
     }

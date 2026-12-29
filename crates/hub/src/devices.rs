@@ -61,14 +61,13 @@ impl Record {
         }
     }
 
-    pub fn observe(&mut self, s: &Snapshot, at: u64) {
+    pub fn observe(&mut self, s: &Snapshot, at: u64) -> bool {
         self.hostname.clone_from(&s.hostname);
         self.last_seen_ms = Some(at);
         self.sampled_at_ms = Some(s.sampled_at_ms);
         self.updated_ms = at;
-        self.capabilities.clear();
         let a = s.advanced.as_ref();
-        for (label, available) in [
+        let measured = [
             (
                 Capability::Cpu,
                 s.cpu_percent.is_some() || a.and_then(|a| a.cores.as_ref()).is_some(),
@@ -103,10 +102,15 @@ impl Record {
                 Capability::Processes,
                 a.and_then(|a| a.processes.as_ref()).is_some(),
             ),
-        ] {
-            if available {
-                self.capabilities.push(label);
-            }
+        ]
+        .into_iter()
+        .filter_map(|(label, available)| available.then_some(label));
+        if self.capabilities.iter().copied().eq(measured.clone()) {
+            false
+        } else {
+            self.capabilities.clear();
+            self.capabilities.extend(measured);
+            true
         }
     }
 
@@ -158,6 +162,18 @@ impl Database {
             })
             .into();
         Some(item)
+    }
+
+    pub fn public_inventory_item(&self, id: Uuid, now: Duration) -> serde_json::Value {
+        let record = self.records.get(&id);
+        serde_json::json!({
+            "device_id": id,
+            "state": self.lifecycle(id, now),
+            "name": record.and_then(|r| r.name.as_deref()),
+            "hostname": record.and_then(|r| r.hostname.as_deref()),
+            "last_seen_ms": record.and_then(|r| r.last_seen_ms),
+            "capabilities": record.map(|r| r.capabilities.as_slice()).unwrap_or_default()
+        })
     }
 
     pub fn update_record(&mut self, id: Uuid, record: Record) {
@@ -322,6 +338,7 @@ pub async fn rename(
     record.name = Some(name.to_owned());
     db.history.edit_device(id, Some(record.clone())).await?;
     db.records.insert(id, record);
+    db.events.publish(crate::events::Change::Device(id));
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -339,6 +356,7 @@ pub async fn forget(
     db.history.edit_device(id, None).await?;
     db.records.remove(&id);
     db.entries.remove(&id);
+    db.events.publish(crate::events::Change::OwnerRegistry(id));
     Ok(StatusCode::NO_CONTENT)
 }
 

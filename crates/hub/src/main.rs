@@ -1,6 +1,7 @@
 mod cli;
 mod clipboard;
 mod devices;
+mod events;
 mod history;
 mod registry;
 mod tls;
@@ -47,6 +48,7 @@ struct Database {
     history: history::History,
     entries: BTreeMap<Uuid, Entry>,
     records: devices::Records,
+    events: events::Events,
     registry: registry::Registry,
     viewers: viewers::Viewers,
     clipboard: clipboard::Clipboard,
@@ -170,7 +172,7 @@ fn record(db: &mut Database, headers: HeaderMap, snapshot: Snapshot) -> StatusCo
         .get(&id)
         .cloned()
         .unwrap_or_else(|| devices::Record::new(kind, at));
-    record.observe(&snapshot, at);
+    let capabilities_changed = record.observe(&snapshot, at);
     db.update_record(id, record);
     db.history.record(&snapshot, at);
     db.entries.insert(
@@ -182,6 +184,10 @@ fn record(db: &mut Database, headers: HeaderMap, snapshot: Snapshot) -> StatusCo
             timeout,
         },
     );
+    db.events.publish(events::Change::Telemetry(id));
+    if capabilities_changed {
+        db.events.publish(events::Change::Capabilities(id));
+    }
     StatusCode::NO_CONTENT
 }
 async fn devices(State(db): State<Store>) -> Json<Vec<Device>> {
@@ -217,6 +223,7 @@ async fn authorize(
 fn app(token: String, db: Store) -> Router {
     Router::new()
         .route("/api/v1/metrics", post(submit))
+        .route("/api/v1/events", get(events::owner))
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/devices/{id}", get(device))
         .route("/api/v1/devices/{id}/history", get(history::query))
@@ -326,6 +333,7 @@ async fn main() -> Result<(), Error> {
         history: history.clone(),
         entries: BTreeMap::new(),
         records,
+        events: events::Events::default(),
         registry,
         viewers,
         clipboard,
@@ -347,11 +355,8 @@ async fn main() -> Result<(), Error> {
                 .route("/api/v1/metrics", post(remote))
                 .route("/api/v1/identity/{id}", axum::routing::head(identity))
                 .route("/api/v1/pair", post(registry::pair))
-                .route("/mobile/v1/devices", get(viewers::devices))
-                .route("/mobile/v1/devices/{id}", get(viewers::device))
-                .route("/mobile/v1/devices/{id}/history", get(viewers::history))
-                .route("/mobile/v1/pair", post(viewers::pair))
-                .route("/mobile/v1/session", axum::routing::head(viewers::session))
+                .nest("/mobile/v1", viewers::routes())
+                .nest("/viewer/v1", viewers::routes())
                 .layer(DefaultBodyLimit::max(16384))
                 .merge(clipboard::routes())
                 .layer(middleware::from_fn_with_state(db.clone(), limit_lan))
