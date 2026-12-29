@@ -1,4 +1,5 @@
 import { message } from "./connection.js";
+import { clipboardView } from "./clipboard.js";
 import { byId, text, indicator, deviceCards, deviceDetails, historyCharts } from "./views.js";
 
 const REFRESH_MS = 3000;
@@ -32,6 +33,8 @@ export function startMonitor(client) {
   const cards = deviceCards(id => navigate({ screen: "detail", id }));
   const details = deviceDetails();
   const graph = historyCharts();
+  const clipboard = clipboardView(client.clipboard, requestRefresh,
+    () => route.screen === "clipboard" && canPoll());
 
   function report(value = "") {
     text(notice, value);
@@ -47,11 +50,12 @@ export function startMonitor(client) {
     setup.hidden = Boolean(origin);
     tabs.hidden = !origin;
     refresh.hidden = !origin;
-    for (const screen of ["overview", "detail", "settings"]) {
+    for (const screen of ["overview", "detail", "clipboard", "settings"]) {
       byId(screen).hidden = !origin || route.screen !== screen;
     }
     for (const [id, current] of [
-      ["tab-devices", route.screen !== "settings"], ["tab-connection", route.screen === "settings"]
+      ["tab-devices", route.screen === "overview" || route.screen === "detail"],
+      ["tab-clipboard", route.screen === "clipboard"], ["tab-connection", route.screen === "settings"]
     ]) {
       if (current) byId(id).setAttribute("aria-current", "page");
       else byId(id).removeAttribute("aria-current");
@@ -61,6 +65,7 @@ export function startMonitor(client) {
 
   function applyRoute(next) {
     const changedDevice = route.id !== next.id;
+    if (route.screen === "clipboard" && next.screen !== "clipboard") clipboard.clear();
     route = next;
     routeRevision++;
     show();
@@ -107,6 +112,7 @@ export function startMonitor(client) {
       backoff = REFRESH_MS;
       requestRefresh();
     } else {
+      clipboard.clear();
       queued = false;
       clearTimeout(timer);
     }
@@ -138,6 +144,10 @@ export function startMonitor(client) {
             }
           }
         }
+      } else if (current.screen === "clipboard") {
+        const inbox = await client.clipboard.state();
+        if (revision !== routeRevision || !canPoll()) return;
+        clipboard.show(inbox);
       } else {
         const devices = await client.devices();
         if (revision !== routeRevision || !canPoll()) return;
@@ -148,6 +158,7 @@ export function startMonitor(client) {
       if (!notice.hidden && notice.dataset.poll === "true") report();
     } catch (error) {
       if (revision !== routeRevision || !canPoll()) return;
+      if (current.screen === "clipboard") clipboard.clear();
       if (error === "unauthorized") {
         await logout(message(error));
       } else if (error === "not_found" && current.screen === "detail") {
@@ -200,6 +211,7 @@ export function startMonitor(client) {
     showReview(null);
     cards([]);
     graph([]);
+    clipboard.clear();
     route = { screen: "overview" };
     window.history.replaceState(route, "");
     show();
@@ -281,10 +293,14 @@ export function startMonitor(client) {
     requestRefresh();
   });
   byId("tab-devices").addEventListener("click", () => navigate({ screen: "overview" }));
+  byId("tab-clipboard").addEventListener("click", () => navigate({ screen: "clipboard" }));
   byId("tab-connection").addEventListener("click", () => navigate({ screen: "settings" }));
   byId("back").addEventListener("click", () => navigate({ screen: "overview" }));
   window.addEventListener("popstate", event => applyRoute(event.state || { screen: "overview" }));
-  document.addEventListener("visibilitychange", requestRefresh);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) clipboard.clear();
+    requestRefresh();
+  });
   window.addEventListener("localhub-pause", () => setForeground(false));
   window.addEventListener("localhub-resume", () => setForeground(true));
   window.history.replaceState(route, "");

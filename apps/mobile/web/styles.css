@@ -196,3 +196,31 @@ input::file-selector-button { margin-right: 8px; padding: 5px; }
 .confirmation dd + dt { margin-top: 8px; }
 #qr-fingerprint { font: 12px ui-monospace, monospace; }
 .scan-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.tabbar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tab { padding-inline: 5px; }
+#clipboard-state { margin-top: 8px; }
+#clipboard-recipient {
+  min-width: 0;
+  width: 100%;
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #121217;
+  color: inherit;
+  font: inherit;
+  padding: 8px 10px;
+}
+.clipboard-message { padding: 10px 0; border-top: 1px solid var(--line); }
+.clipboard-message strong { overflow-wrap: anywhere; }
+.clipboard-preview {
+  max-height: 11rem;
+  overflow: auto;
+  margin: 8px 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #141419;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 8px;
+}
+.clipboard-message .scan-actions button { flex: 1; }

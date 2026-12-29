@@ -193,3 +193,116 @@ pub async fn viewer_history(
         .history(id)
         .await
 }
+
+mod clipboard {
+    use super::{Connection, State, Webview, Wry};
+    use localhub_core::{
+        clipboard::{Peer, State as Inbox},
+        clipboard_client::{Failure, Preview},
+    };
+    use tauri_plugin_localhub_secure::{Clipboard, ClipboardOperation, Secure};
+    use uuid::Uuid;
+
+    async fn native(
+        secure: &Secure<Wry>,
+        webview: &Webview<Wry>,
+        operation: ClipboardOperation<'_>,
+    ) -> Result<Option<String>, Failure> {
+        match secure
+            .clipboard(webview, operation)
+            .await
+            .map_err(|_| Failure::LocalClipboard)?
+        {
+            Clipboard::Ready => Ok(None),
+            Clipboard::Captured { text } => Ok(Some(text)),
+            Clipboard::Foreground => Err(Failure::Foreground),
+            Clipboard::Unavailable => Err(Failure::LocalClipboard),
+            Clipboard::Size => Err(Failure::TextSize),
+        }
+    }
+
+    #[tauri::command]
+    pub async fn clipboard_state(connection: State<'_, Connection>) -> Result<Inbox, Failure> {
+        let session = connection.0.lock().await;
+        let clipboard = session
+            .monitor
+            .as_ref()
+            .ok_or(Failure::Unauthorized)?
+            .clipboard();
+        let mut state = clipboard.state().await?;
+        state.send_window = None;
+        Ok(state)
+    }
+
+    #[tauri::command]
+    pub async fn clipboard_send(
+        connection: State<'_, Connection>,
+        secure: State<'_, Secure<Wry>>,
+        webview: Webview<Wry>,
+        to: Peer,
+    ) -> Result<(), Failure> {
+        let session = connection.0.lock().await;
+        let clipboard = session
+            .monitor
+            .as_ref()
+            .ok_or(Failure::Unauthorized)?
+            .clipboard();
+        let state = clipboard.state().await?;
+        let window = state.window_for(to)?;
+        let text = native(&secure, &webview, ClipboardOperation::Read)
+            .await?
+            .ok_or(Failure::LocalClipboard)?;
+        clipboard.send(to, window, text).await?;
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn clipboard_preview(
+        connection: State<'_, Connection>,
+        id: Uuid,
+    ) -> Result<Preview, Failure> {
+        let session = connection.0.lock().await;
+        session
+            .monitor
+            .as_ref()
+            .ok_or(Failure::Unauthorized)?
+            .clipboard()
+            .preview(id)
+            .await
+    }
+
+    #[tauri::command]
+    pub async fn clipboard_accept(
+        connection: State<'_, Connection>,
+        secure: State<'_, Secure<Wry>>,
+        webview: Webview<Wry>,
+        id: Uuid,
+    ) -> Result<(), Failure> {
+        let session = connection.0.lock().await;
+        let clipboard = session
+            .monitor
+            .as_ref()
+            .ok_or(Failure::Unauthorized)?
+            .clipboard();
+        native(&secure, &webview, ClipboardOperation::Ready).await?;
+        let text = clipboard.accept(id).await?;
+        native(&secure, &webview, ClipboardOperation::Write(&text)).await?;
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn clipboard_dismiss(
+        connection: State<'_, Connection>,
+        id: Uuid,
+    ) -> Result<(), Failure> {
+        let session = connection.0.lock().await;
+        session
+            .monitor
+            .as_ref()
+            .ok_or(Failure::Unauthorized)?
+            .clipboard()
+            .dismiss(id)
+            .await
+    }
+}
+pub use clipboard::*;

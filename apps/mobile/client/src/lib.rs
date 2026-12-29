@@ -270,6 +270,15 @@ impl Monitor {
         &self.hub.origin
     }
 
+    pub fn clipboard(&self) -> localhub_core::clipboard_client::Client<'_> {
+        localhub_core::clipboard_client::Client {
+            client: &self.hub.client,
+            origin: self.origin(),
+            token: &self.token,
+            agent: None,
+        }
+    }
+
     pub async fn relocate(&self, origin: &str) -> Result<Self> {
         let hub = Hub::new(origin, &self.ca)?;
         send(

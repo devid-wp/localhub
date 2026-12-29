@@ -17,6 +17,14 @@ const errors = {
   qr_fingerprint: "The QR certificate does not match its fingerprint. Scan a fresh code from the owner.",
   camera_denied: "Camera access was denied. Allow it in Android settings or use manual connection.",
   camera_unavailable: "The camera is unavailable. Use manual connection.",
+  disabled: "The owner has not enabled clipboard access for this phone.",
+  unavailable: "The recipient or transfer is unavailable, expired, or already handled.",
+  stale: "The send window expired. Try sending again.",
+  text_size: "Clipboard transfer requires 1–65536 bytes of UTF-8 text.",
+  network: "Could not reach the hub securely.",
+  invalid: "The hub returned an unexpected clipboard response.",
+  foreground: "Keep LocalHub in the foreground to use the clipboard.",
+  local_clipboard: "The local clipboard operation failed. If a transfer was accepted, ask the sender to resend it.",
   scan_timed_out: "The camera timed out. Tap Scan QR to try again."
 };
 
@@ -39,6 +47,13 @@ export function androidConnection(invoke) {
     logout: () => invoke("logout_viewer"),
     devices: () => invoke("viewer_devices"),
     device: id => invoke("viewer_device", { id }),
-    history: id => invoke("viewer_history", { id })
+    history: id => invoke("viewer_history", { id }),
+    clipboard: {
+      state: () => invoke("clipboard_state"),
+      send: to => invoke("clipboard_send", { to }),
+      preview: id => invoke("clipboard_preview", { id }),
+      accept: id => invoke("clipboard_accept", { id }),
+      dismiss: id => invoke("clipboard_dismiss", { id })
+    }
   };
 }

@@ -11,6 +11,11 @@
     "allow-logout-viewer",
     "allow-viewer-devices",
     "allow-viewer-device",
-    "allow-viewer-history"
+    "allow-viewer-history",
+    "allow-clipboard-state",
+    "allow-clipboard-send",
+    "allow-clipboard-preview",
+    "allow-clipboard-accept",
+    "allow-clipboard-dismiss"
   ]
 }

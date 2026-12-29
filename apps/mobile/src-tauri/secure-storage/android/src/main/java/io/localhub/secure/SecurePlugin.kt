@@ -2,8 +2,11 @@ package io.localhub.secure
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.PersistableBundle
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.text.InputFilter
@@ -71,6 +74,65 @@ class SecurePlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun onResume(activity: AppCompatActivity) {
         webView?.evaluateJavascript("window.dispatchEvent(new Event('localhub-resume'))", null)
+    }
+
+    private val clipboardLimit = 64 * 1024
+
+    private fun clipboardResult(invoke: Invoke, status: String, text: String? = null) {
+        invoke.resolve(JSObject().apply {
+            put("status", status)
+            if (text != null) put("text", text)
+        })
+    }
+
+    private fun withClipboard(invoke: Invoke, action: (ClipboardManager) -> Unit) {
+        activity.runOnUiThread {
+            if (!activity.hasWindowFocus() || activity.isFinishing || activity.isDestroyed) {
+                clipboardResult(invoke, "foreground")
+                return@runOnUiThread
+            }
+            try {
+                val clipboard = activity.getSystemService(ClipboardManager::class.java)
+                if (clipboard == null) clipboardResult(invoke, "unavailable")
+                else action(clipboard)
+            } catch (_: Exception) {
+                clipboardResult(invoke, "unavailable")
+            }
+        }
+    }
+
+    @Command
+    fun clipboardReady(invoke: Invoke) = withClipboard(invoke) {
+        clipboardResult(invoke, "ready")
+    }
+
+    @Command
+    fun clipboardRead(invoke: Invoke) = withClipboard(invoke) { clipboard ->
+        val clip = clipboard.primaryClip
+        val text = if (clip != null && clip.itemCount > 0 &&
+            clip.description.hasMimeType("text/*")) clip.getItemAt(0).text?.toString() else null
+        when {
+            text == null -> clipboardResult(invoke, "unavailable")
+            text.isEmpty() || text.length > clipboardLimit ||
+                text.toByteArray(Charsets.UTF_8).size > clipboardLimit -> clipboardResult(invoke, "size")
+            else -> clipboardResult(invoke, "captured", text)
+        }
+    }
+
+    @Command
+    fun clipboardWrite(invoke: Invoke) = withClipboard(invoke) { clipboard ->
+        val text = invoke.getArgs().getString("text")
+        if (text.isEmpty() || text.length > clipboardLimit ||
+            text.toByteArray(Charsets.UTF_8).size > clipboardLimit) {
+            clipboardResult(invoke, "size")
+        } else {
+            val data = ClipData.newPlainText("LocalHub", text)
+            data.description.extras = PersistableBundle().apply {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+            clipboard.setPrimaryClip(data)
+            clipboardResult(invoke, "ready")
+        }
     }
 
     private fun keyStore() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

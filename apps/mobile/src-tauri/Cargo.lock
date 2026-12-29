@@ -1549,16 +1549,19 @@ name = "localhub-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "reqwest 0.12.28",
  "ring",
  "rustix",
  "serde",
+ "serde_json",
  "uuid",
 ]
 
 [[package]]
 name = "localhub-mobile"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "localhub-core",
  "localhub-viewer-client",
  "serde",
  "serde_json",

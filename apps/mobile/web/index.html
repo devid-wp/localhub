@@ -88,6 +88,25 @@
       </div>
     </section>
 
+    <section id="clipboard" hidden>
+      <h1>Clipboard</h1>
+      <p id="clipboard-state" class="muted">Checking clipboard access…</p>
+      <form id="clipboard-send" class="panel form" hidden>
+        <label>Send text to
+          <select id="clipboard-recipient" required>
+            <option value="">Choose a device</option>
+          </select>
+        </label>
+        <button id="clipboard-paste" class="primary" type="submit" disabled>Paste &amp; Send</button>
+      </form>
+      <p id="clipboard-feedback" class="notice" role="status" hidden></p>
+      <section id="clipboard-inbox" class="panel block" hidden>
+        <h2>Incoming</h2>
+        <p id="clipboard-empty" class="muted">No pending transfers</p>
+        <div id="clipboard-messages"></div>
+      </section>
+    </section>
+
     <section id="settings" hidden>
       <h1>Connection</h1>
       <p class="muted">The hub certificate and hostname are checked on every new connection.</p>
@@ -103,6 +122,7 @@
   </main>
   <nav id="tabbar" class="tabbar" aria-label="Monitor" hidden>
     <button id="tab-devices" class="tab" type="button" aria-current="page">Devices</button>
+    <button id="tab-clipboard" class="tab" type="button">Clipboard</button>
     <button id="tab-connection" class="tab" type="button">Connection</button>
   </nav>
 </body>

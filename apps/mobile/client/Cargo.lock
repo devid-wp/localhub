@@ -425,9 +425,11 @@ name = "localhub-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "reqwest",
  "ring",
  "rustix",
  "serde",
+ "serde_json",
  "uuid",
 ]
 

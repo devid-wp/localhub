@@ -11,6 +11,11 @@ fn main() {
             "viewer_devices",
             "viewer_device",
             "viewer_history",
+            "clipboard_state",
+            "clipboard_send",
+            "clipboard_preview",
+            "clipboard_accept",
+            "clipboard_dismiss",
         ]),
     ))
     .expect("unable to prepare LocalHub build");

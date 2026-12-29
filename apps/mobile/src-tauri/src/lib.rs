@@ -30,6 +30,11 @@ pub fn run() {
             connection::viewer_devices,
             connection::viewer_device,
             connection::viewer_history,
+            connection::clipboard_state,
+            connection::clipboard_send,
+            connection::clipboard_preview,
+            connection::clipboard_accept,
+            connection::clipboard_dismiss,
         ]);
     builder
         .run(tauri::generate_context!())
