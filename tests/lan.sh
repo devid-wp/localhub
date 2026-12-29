@@ -67,6 +67,12 @@ cred=$tmp/a/localhub/agent/enrollment.json
 [[ $(stat -c %a "$cred") == 600 ]]
 jq -r '"Authorization: Bearer "+.token' "$cred" > "$tmp/device"
 [[ $(lan -H "@$tmp/device" "$url/api/v1/devices") == 404 ]]
+[[ $(lan -H "@$tmp/device" "$url/api/v1/devices/$id_a/history") == 404 ]]
+[[ $(request -H "@$tmp/device" -o /dev/null -w '%{http_code}' "$base/api/v1/devices/$id_a/history") == 401 ]]
+[[ $(lan -I -H "@$tmp/device" "$url/api/v1/identity/$id_b") == 401 ]]
+"$H" doctor
+XDG_STATE_HOME="$tmp/a" "$A" doctor
+local_api "$id_a" | jq -e '.online==false and .snapshot==null' >/dev/null
 [[ $(request -H "@$tmp/device" -o /dev/null -w '%{http_code}' "$base/api/v1/devices") == 401 ]]
 post() { lan -H "@$tmp/device" -H 'Content-Type: application/json' --data-binary @- "$url/api/v1/metrics"; }
 [[ $(XDG_STATE_HOME="$tmp/b" "$A" snapshot | post) == 401 ]]
@@ -90,6 +96,7 @@ start main
 for id in "$id_a" "$id_b"; do
     local_api "$id" | jq -e '.online==false and .snapshot==null and .last_seen_ms==null' >/dev/null
 done
+"$H" history "$id_a" | grep -qE '^[0-9]+ '
 kill -CONT "$a"
 wait_for online "$id_a"
 kill "$a"
@@ -104,6 +111,7 @@ request -f --http1.1 --cacert "$tmp/ca.pem" -o /dev/null \
     --data-binary "@$tmp/body" "$url/api/v1/metrics"
 [[ $(post < "$tmp/body") == 409 ]]
 "$H" revoke "$id_a"
+if XDG_STATE_HOME="$tmp/a" "$A" doctor >/dev/null; then exit 1; fi
 [[ $(post < "$tmp/body") == 401 ]]
 stop_hub
 start main

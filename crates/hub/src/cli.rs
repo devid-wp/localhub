@@ -130,20 +130,25 @@ pub async fn admin(args: &[String]) -> Result<(), Error> {
     let base = format!("http://{}", localhub_core::address()?);
     let api = format!("{base}/api/v1/devices");
     let client = client().build()?;
-    let request=match args{
-[cmd] if cmd=="code"=>client.post(format!("{base}/admin/code")),
-[cmd] if cmd=="list"=>client.get(format!("{base}/admin/devices")),
-[cmd] if cmd=="doctor"=>client.get(format!("{base}/admin/history")),
-[cmd] if cmd=="status"=>client.get(&api),
-[cmd,id] if cmd=="metrics"=>client.get(format!("{api}/{}",id.parse::<Uuid>()?)),
-[cmd,id,rest @ ..] if cmd=="history" && rest.len()<=1=>{
-let mut url=format!("{api}/{}/history",id.parse::<Uuid>()?);
-if let Some(step)=rest.first(){url.push_str(&format!("?step={}",step.parse::<u64>()?))}
-client.get(url)
-}
-[cmd,id] if cmd=="revoke"=>client.delete(format!("{base}/admin/devices/{}",id.parse::<Uuid>()?)),
-_=>return Err("usage: localhub-hub [doctor|status|metrics UUID|history UUID [STEP]|code|list|revoke UUID]".into())
-};
+    const USAGE: &str = "usage: localhub-hub [doctor|status|metrics UUID|history UUID [STEP]|code|list|revoke UUID]";
+    let request = match args {
+        [cmd] if cmd == "code" => client.post(format!("{base}/admin/code")),
+        [cmd] if cmd == "list" => client.get(format!("{base}/admin/devices")),
+        [cmd] if cmd == "doctor" => client.get(format!("{base}/admin/history")),
+        [cmd] if cmd == "status" => client.get(&api),
+        [cmd, id] if cmd == "metrics" => client.get(format!("{api}/{}", id.parse::<Uuid>()?)),
+        [cmd, id, rest @ ..] if cmd == "history" && rest.len() <= 1 => {
+            let mut url = format!("{api}/{}/history", id.parse::<Uuid>()?);
+            if let Some(step) = rest.first() {
+                url.push_str(&format!("?step={}", step.parse::<u64>()?))
+            }
+            client.get(url)
+        }
+        [cmd, id] if cmd == "revoke" => {
+            client.delete(format!("{base}/admin/devices/{}", id.parse::<Uuid>()?))
+        }
+        _ => return Err(USAGE.into()),
+    };
     let response = request
         .bearer_auth(localhub_core::token()?)
         .send()

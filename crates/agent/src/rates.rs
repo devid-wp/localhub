@@ -238,4 +238,16 @@ mod tests {
         assert_eq!(rate(Some(0), 7, Duration::ZERO, 1), None);
         assert_eq!(network(" eth0: 41 0 0 0 0 0 0 0 59").unwrap().1, [41, 59]);
     }
+
+    #[test]
+    fn stat_comm_and_pid_reuse() {
+        let line = "45 (worker ) name) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21";
+        let (key, row, ticks) = task(line).unwrap();
+        assert_eq!(row.name, "worker ) name");
+        assert_eq!(ticks, 23);
+        assert_eq!(row.rss_bytes, Some(21 * rustix::param::page_size() as u64));
+        assert_eq!(key, (45, 19));
+        assert_ne!(key, task(&line.replace(" 19 ", " 999 ")).unwrap().0);
+        assert!(task("1 (broken) R").is_none());
+    }
 }

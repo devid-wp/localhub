@@ -1,7 +1,8 @@
 # LocalHub
 
 Linux telemetry over loopback HTTP with optional private LAN HTTPS. Requires a current stable Rust toolchain
-with Cargo, a C compiler for ring and a native linker. Runs as your user. No cloud service is involved.
+with Cargo, a C compiler for ring, a native linker, pkg-config and SQLite 3
+development files. Check SQLite discovery with `pkg-config --modversion sqlite3`. Runs as your user. No cloud service is involved.
 
 ## Build and run on one computer
 
@@ -35,6 +36,68 @@ The hub and unpaired agent read it at startup. Restart both after rotation. The 
 snapshot command needs no token. Set `LOCALHUB_ADDR` for both processes to
 change the loopback IP and port (default `127.0.0.1:8787`). The agent bypasses
 proxies and refuses redirects.
+
+## Core 2.0 commands
+
+While the processes are running, use the hub owner's shell for the hub
+commands. Run the agent check on the machine that collects telemetry.
+
+```bash
+target/release/localhub-agent doctor
+target/release/localhub-hub doctor
+target/release/localhub-hub status
+read -rp 'Device UUID? ' id
+target/release/localhub-hub metrics "$id"
+target/release/localhub-hub history "$id" 0
+target/release/localhub-hub history "$id" 60
+target/release/localhub-hub history "$id" 300
+```
+
+The agent checks collector availability, sample validity, available storage,
+connection and credentials without submitting a heartbeat. The hub checks
+owner access, the SQLite worker, retention settings and the TLS listener if
+enabled. `status` includes local and enrolled devices. `list` shows enrollments.
+`metrics` suppresses historical readings for offline devices.
+
+By default, the agent omits loopback traffic and process lists. To inspect
+one sample with both enabled, run the command below. To keep the settings,
+use the same environment variables with `run`. Enabling process summaries
+shares process names and PIDs with the owner. The collector reads process
+statistics only. It never reads other processes' arguments or environment.
+
+```bash
+LOCALHUB_LOOPBACK=1 LOCALHUB_PROCESSES=1 target/release/localhub-agent snapshot
+```
+
+### Storage and sampling
+
+Set these variables before starting the corresponding process.
+
+| Variable | Default | Meaning |
+|---|---:|---|
+| Agent `LOCALHUB_INTERVAL_SECS` | 3 | Sampling interval, 1–86400 seconds |
+| Hub `LOCALHUB_FINE_SECS` | 60 | Short-term bucket width, 10–3600 seconds |
+| Hub `LOCALHUB_FINE_HOURS` | 24 | Short-term retention, 1–720 hours |
+| Hub `LOCALHUB_COARSE_SECS` | 300 | Long-term width, greater than fine width and at most 86400 seconds |
+| Hub `LOCALHUB_COARSE_HOURS` | 168 | Long-term retention, at least fine retention and at most 8760 hours |
+| Hub `LOCALHUB_FLUSH_SECS` | 60 | Batch interval, 5–300 seconds |
+
+The hub keeps up to 120 recent numeric points per device in memory. History
+step 0 selects these points. Positive steps select configured bucket widths.
+The SQLite file at `${XDG_STATE_HOME:-$HOME/.local/state}/localhub/hub/history.sqlite3`
+stores numeric aggregates keyed by UUID. Process names, PIDs, mount paths and
+raw snapshots stay out of the database. Revoking a credential stops submissions.
+Historical points remain available to the owner until they expire.
+
+**Changing bucket widths removes rows for widths no longer configured.**
+Back up the database with the hub stopped before changing widths. On SIGINT
+or SIGTERM the hub attempts a final flush. An abrupt stop can lose the current
+batch. If SQLite is unavailable, live telemetry and recent history can still
+work. The worker retries on its batch schedule. Check the dropped sample
+counter with `localhub-hub doctor` after prolonged storage problems.
+
+See [Protocol and history queries](PROTOCOL.md) for field units, aggregation,
+limits and a curl example.
 
 ## Pair two Linux computers
 
@@ -151,8 +214,8 @@ restart. Run pair with a new code to replace it.
   utilization is percent and temperatures are Celsius. Unknown readings are null.
 - `crates/agent` stores a UUID in
   `${XDG_STATE_HOME:-$HOME/.local/state}/localhub/device-id`. CPU usage uses two
-  aggregate /proc/stat readings 250 ms apart, excluding idle and I/O wait from
-  busy time. Memory comes from /proc/meminfo. Root disk availability uses
+  /proc/stat readings 250 ms apart initially, then successive samples. Idle
+  and I/O wait are excluded from busy time. Memory comes from /proc/meminfo. Root disk availability uses
   statvfs blocks available to ordinary users. Optional nvidia-smi has a 2 s timeout.
   The agent samples every 3 s by default (`LOCALHUB_INTERVAL_SECS`, 1–86400).
   Failed submissions trigger fresh samples after 1, 2, 4, 8, 16, then 30 s.
@@ -163,7 +226,7 @@ restart. Run pair with a new code to replace it.
   sends `x-localhub-interval` in seconds (default 3). Expiry is the interval
   plus twice the interval + 1 second of grace, with grace bounded to 7–60 seconds.
   The default expires after 10 seconds. Only enrolled UUIDs and SHA-256 hashes
-  of random device credentials persist in the registry. Restart clears telemetry
+  of random device credentials persist in the registry. Restart clears live readings
   and returns enrolled devices offline with null snapshot and last-seen fields.
 
 The following table covers loopback. Owner credentials authorize the private
@@ -175,8 +238,10 @@ reads, local submissions for unenrolled UUIDs, and CLI administration.
 | POST /api/v1/metrics | Bearer | Send snapshot JSON with application/json, 16 KiB maximum. Success returns 204 |
 | GET /api/v1/devices | Bearer | Array of devices |
 | GET /api/v1/devices/{id} | Bearer | Device by UUID or 404 |
+| GET /api/v1/devices/{id}/history | Owner | Up to 360 numeric points |
 
-The TLS listener exposes GET /health, POST /api/v1/pair and POST /api/v1/metrics.
+The TLS listener exposes GET /health, POST /api/v1/pair, POST /api/v1/metrics
+and HEAD /api/v1/identity/{id} for a credential check without device data.
 A credential is valid only for its own UUID. The hub rejects non-increasing LAN
 sample timestamps within a session. Limits per minute are 180 LAN requests per
 source IP, 20 pairing attempts across the hub and 600 owner API requests.
@@ -199,4 +264,62 @@ cargo test --workspace
 cargo build --release
 bash tests/live.sh
 bash tests/lan.sh
+bash tests/core.sh
 ```
+
+The Core suite uses the sqlite3 CLI and jq. It exercises both v1 formats,
+bounded queries, abrupt termination, database outage and recovery in a
+temporary state directory. Run the optional ten-minute profile with iproute2
+(`ss`), awk, sqlite3 and a disk-backed checkout.
+
+```bash
+bash tests/profile.sh > target/profile.log
+awk -f tests/profile.awk target/profile.log
+```
+
+The profile runs one TLS agent with a three-second interval on loopback.
+It samples process RSS, CPU ticks, storage writes and TCP byte counters every
+ten seconds. The summary requires a single uninterrupted connection. Measurements
+exclude initial pairing and final shutdown. TCP counters include encrypted
+payload and exclude packet headers.
+
+To repeat the mixed-version test without changing the checkout, build the
+Phase 2 commit in a temporary directory and pass its release directory to
+the script. The script enrolls once, tests both upgrade orders over TLS and
+checks the advanced fields after both processes are upgraded.
+
+```bash
+old=$(mktemp -d)
+git archive 00b42cf Cargo.toml Cargo.lock crates | tar -x -C "$old"
+cargo build --locked --release --manifest-path "$old/Cargo.toml"
+bash tests/upgrade.sh "$old/target/release"
+```
+
+### Measured release profile
+
+One Linux laptop, one hub and one paired agent over loopback TLS. Both runs
+used three-second sampling, process summaries disabled, 61 observations and
+a continuous TCP connection. CPU is the change in process ticks as a share
+of one core. RSS is the sum of both processes, including shared pages.
+
+| Measurement | Phase 2 (00b42cf) | Core 2.0 (6a5263b) |
+|---|---:|---:|
+| Elapsed seconds | 602.16 | 602.27 |
+| Mean hub RSS, KiB | 6,629.9 | 9,101.0 |
+| Mean agent RSS, KiB | 6,202.0 | 6,776.9 |
+| Mean combined RSS, MiB | 12.53 | 15.51 |
+| Peak sampled combined RSS, MiB | 12.54 | 15.52 |
+| Hub CPU | 0.0083% | 0.0183% |
+| Agent CPU | 0.0399% | 0.2806% |
+| Hub write_bytes | 0 | 2,113,536 |
+| Agent write_bytes | 0 | 0 |
+| Agent TCP bytes sent | 135,884 | 617,341 |
+| Agent TCP bytes received | 17,200 | 17,286 |
+| Bidirectional bytes/s | 254.2 | 1,053.7 |
+
+The Phase 2 temporary state was on tmpfs. Core 2.0 used disk-backed Btrfs
+to measure SQLite activity. Linux /proc/PID/io write_bytes reflects storage
+accounting, which varies with the filesystem. The Core run ended with a
+12,288-byte database, 11 fine buckets, 3 coarse buckets and zero reported
+drops. These runs used real local sensors and simulated the network peer.
+They do not measure Wi-Fi overhead or two physical computers.

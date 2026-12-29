@@ -232,4 +232,34 @@ mod tests {
             Some([0.12, 0.33, 0.44])
         );
     }
+
+    #[test]
+    fn multiple_amd_cards_and_missing_hwmon() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        for n in [0, 1] {
+            let d = root.join(format!("card{n}/device"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("vendor"), "0x1002").unwrap();
+            fs::write(d.join("gpu_busy_percent"), "36").unwrap();
+        }
+        let hw = root.join("card0/device/hwmon/hwmon4");
+        fs::create_dir_all(&hw).unwrap();
+        for (file, v) in [
+            ("name", "amdgpu"),
+            ("temp1_input", "49500"),
+            ("fan1_input", "1200"),
+            ("power1_average", "47500000"),
+        ] {
+            fs::write(hw.join(file), v).unwrap();
+        }
+        let mut cards = amd(&root);
+        cards.sort_by_key(|c| c.name.clone());
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].celsius, Some(49.5));
+        assert_eq!(cards[0].watts, Some(47.5));
+        assert_eq!(cards[0].fan_rpm, Some(1200));
+        assert_eq!(cards[1].percent, Some(36));
+        assert!(cards[1].watts.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -262,7 +262,10 @@ impl Buffers {
             return Ok(result);
         }
         let db = db.ok_or("history unavailable")?;
-        let mut statement=db.prepare("SELECT at,data FROM aggregates WHERE device=? AND step=? AND at BETWEEN ? AND ? ORDER BY at DESC LIMIT ?")?;
+        let mut statement = db.prepare(
+            "SELECT at,data FROM aggregates
+             WHERE device=? AND step=? AND at BETWEEN ? AND ? ORDER BY at DESC LIMIT ?",
+        )?;
         let mut rows = statement.query(params![
             id.to_string(),
             w.step as i64,
@@ -456,9 +459,13 @@ impl History {
 pub async fn status(State(store): State<Store>) -> Json<serde_json::Value> {
     let db = store.read().await;
     let h = &db.history;
-    Json(
-        serde_json::json!({"lan":db.lan,"storage":h.healthy.load(Ordering::Relaxed),"dropped":h.dropped.load(Ordering::Relaxed),"tiers":h.config.tiers,"flush_secs":h.config.flush.as_secs()}),
-    )
+    Json(serde_json::json!({
+        "lan": db.lan,
+        "storage": h.healthy.load(Ordering::Relaxed),
+        "dropped": h.dropped.load(Ordering::Relaxed),
+        "tiers": h.config.tiers,
+        "flush_secs": h.config.flush.as_secs()
+    }))
 }
 pub async fn query(
     State(store): State<Store>,
@@ -560,5 +567,62 @@ mod tests {
             .window(config(), 1234)
             .is_none()
         );
+    }
+
+    #[test]
+    fn full_database_keeps_bounded_batch_for_retry() {
+        let path = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let mut db = open(&path).unwrap();
+        let page_count: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        db.pragma_update(None, "max_page_count", page_count)
+            .unwrap();
+        let mut data = Buffers::default();
+        let id = Uuid::new_v4();
+        for i in 0..90 {
+            data.push(id, i * 60_000, [Some(1.0); N], config());
+        }
+        let error = flush(&mut db, &mut data.pending, config(), 5_400_000).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        assert_eq!(data.pending.len(), 108);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM aggregates", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        db.pragma_update(None, "max_page_count", 1000).unwrap();
+        flush(&mut db, &mut data.pending, config(), 5_400_000).unwrap();
+        assert!(data.pending.is_empty());
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn pending_and_response_bounds() {
+        let id = Uuid::new_v4();
+        let mut data = Buffers::default();
+        for i in 0..5000 {
+            data.push(id, i * 60_000, [Some(0.0); N], config());
+        }
+        assert_eq!(data.pending.len(), 4096);
+        let window = Range {
+            from_ms: Some(0),
+            ..Range::default()
+        };
+        assert!(window.window(config(), 32 * 86400000).is_none());
+        let recent = Window {
+            step: 0,
+            start: 0,
+            end: 300_000_000,
+            limit: 3,
+        };
+        let rows = data.query(None, id, recent).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].at_ms < rows[2].at_ms);
+        assert_eq!(rows[2].at_ms, 4999 * 60_000);
     }
 }
