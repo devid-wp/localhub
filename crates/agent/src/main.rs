@@ -18,7 +18,7 @@ async fn run(id: Uuid) -> Result<(), Error> {
         if enrollment.device_id != id {
             return Err("device-id does not match enrollment".into());
         }
-        let client = localhub_agent::transport::tls(&enrollment.origin, &enrollment.ca).await?;
+        let client = localhub_agent::transport::tls(&enrollment.origin, &enrollment.ca)?;
         (
             client,
             format!("{}/api/v1/metrics", enrollment.origin),

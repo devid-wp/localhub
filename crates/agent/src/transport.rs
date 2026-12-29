@@ -2,7 +2,23 @@ use localhub_core::Error;
 use reqwest::{Certificate, Client, Url};
 use std::{net::IpAddr, time::Duration};
 
-pub async fn tls(origin: &str, ca: &[u8]) -> Result<Client, Error> {
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+
+fn local(ip: IpAddr) -> bool {
+    matches!(ip,IpAddr::V4(ip) if ip.is_private()||ip.is_loopback())
+}
+// Resolve on each new connection so starting offline is recoverable.
+struct LanResolver;
+impl Resolve for LanResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let addresses = tokio::net::lookup_host((name.as_str().to_owned(), 0)).await?;
+            Ok(Box::new(addresses.filter(|a| local(a.ip()))) as Addrs)
+        })
+    }
+}
+
+pub fn tls(origin: &str, ca: &[u8]) -> Result<Client, Error> {
     let url = Url::parse(origin).map_err(|_| "invalid HTTPS URL")?;
     if url.scheme() != "https"
         || !url.username().is_empty()
@@ -15,20 +31,19 @@ pub async fn tls(origin: &str, ca: &[u8]) -> Result<Client, Error> {
         return Err("expected an HTTPS origin like https://192.168.1.5:8788".into());
     }
     let host = url.host_str().ok_or("missing host")?;
-    let port = url.port_or_known_default().ok_or("missing port")?;
-    let addr = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await??
-    .find(|a| matches!(a.ip(),IpAddr::V4(ip) if ip.is_private() || ip.is_loopback()))
-    .ok_or("expected a private IPv4 or loopback destination")?;
+    // Literal IPs bypass reqwest's DNS resolver.
+    if host.starts_with('[')
+        || host.parse::<IpAddr>().is_ok_and(|ip| !local(ip))
+        || url.port() == Some(0)
+    {
+        return Err("expected a private IPv4 or loopback destination".into());
+    }
     Ok(Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
-        .resolve(host, addr)
+        .dns_resolver(std::sync::Arc::new(LanResolver))
         .tls_built_in_root_certs(false)
         .add_root_certificate(Certificate::from_der(ca)?)
         .build()?)
@@ -61,7 +76,7 @@ pub async fn pair(device_id: Uuid) -> Result<(), Error> {
     if fingerprint(&ca) != expected.to_ascii_lowercase() {
         return Err("CA fingerprint mismatch".into());
     }
-    let client = tls(&origin, &ca).await?;
+    let client = tls(&origin, &ca)?;
     let code = if io::stdin().is_terminal() {
         rpassword::prompt_password("Pairing code (hidden) ")?
     } else {
@@ -94,4 +109,18 @@ pub async fn pair(device_id: Uuid) -> Result<(), Error> {
     )?;
     println!("Paired {device_id}");
     Ok(())
+}
+
+#[test]
+fn reject_unsafe_destinations() {
+    for url in [
+        "http://127.0.0.1",
+        "https://0.0.0.0",
+        "https://8.8.8.8",
+        "https://[::1]",
+        "https://user@localhost",
+        "https://localhost/path",
+    ] {
+        assert!(tls(url, b"").is_err());
+    }
 }
