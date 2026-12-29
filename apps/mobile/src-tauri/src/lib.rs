@@ -22,6 +22,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             connection::connection_status,
             connection::enroll_viewer,
+            connection::scan_viewer,
+            connection::confirm_viewer,
+            connection::discard_scan,
             connection::reconnect_viewer,
             connection::logout_viewer,
             connection::viewer_devices,

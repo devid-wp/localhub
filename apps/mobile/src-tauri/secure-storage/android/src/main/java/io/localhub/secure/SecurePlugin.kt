@@ -115,7 +115,8 @@ class SecurePlugin(private val activity: Activity) : Plugin(activity) {
             .setBarcodeImageEnabled(false)
             .setTimeout(60_000)
             .addExtra(Intents.Scan.SHOW_MISSING_CAMERA_PERMISSION_DIALOG, false)
-        startActivityForResult(invoke, options.createScanIntent(activity), "pairingScanned")
+        val intent = options.createScanIntent(activity).setFlags(0)
+        startActivityForResult(invoke, intent, "pairingScanned")
     }
 
     @ActivityCallback

@@ -11,7 +11,13 @@ const errors = {
   invalid_response: "The hub returned an unexpected response.",
   storage: "The Android credential store could not complete the operation.",
   cancelled: "Pairing cancelled.",
-  already_paired: "Log out before pairing another hub."
+  already_paired: "Forget the current hub before pairing another.",
+  invalid_qr: "This is not a valid LocalHub pairing QR. Scan a fresh code.",
+  qr_expired: "The QR has expired or the clocks differ. Ask the owner for a fresh code.",
+  qr_fingerprint: "The QR certificate does not match its fingerprint. Scan a fresh code from the owner.",
+  camera_denied: "Camera access was denied. Allow it in Android settings or use manual connection.",
+  camera_unavailable: "The camera is unavailable. Use manual connection.",
+  scan_timed_out: "The camera timed out. Tap Scan QR to try again."
 };
 
 export function message(error) {
@@ -21,6 +27,9 @@ export function message(error) {
 export function androidConnection(invoke) {
   return {
     load: () => invoke("connection_status"),
+    scan: () => invoke("scan_viewer"),
+    confirm: () => invoke("confirm_viewer"),
+    discard: () => invoke("discard_scan"),
     enroll: async (origin, file, fingerprint, label) => {
       if (!file || file.size < 1 || file.size > 16384) throw "certificate";
       const ca = Array.from(new Uint8Array(await file.arrayBuffer()));

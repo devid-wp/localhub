@@ -16,24 +16,45 @@
   </header>
   <main>
     <section id="setup" hidden>
-      <h1>Connect to your hub</h1>
-      <p class="muted">Use the hub’s LAN HTTPS address. Get the SHA-256 fingerprint from the owner separately from the certificate file.</p>
-      <form id="enrollment" class="panel form">
-        <label>Hub HTTPS address
-          <input name="origin" type="url" placeholder="https://192.168.1.5:8788" maxlength="300" required>
-        </label>
-        <label>Public CA certificate
-          <input name="certificate" type="file" accept=".der,.cer,application/pkix-cert,application/octet-stream" required>
-        </label>
-        <label>CA SHA-256 fingerprint
-          <input name="fingerprint" type="text" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" pattern="[0-9a-fA-F]{64}" required>
-        </label>
-        <label>Viewer name
-          <input name="label" type="text" value="Android phone" maxlength="80" required>
-        </label>
-        <button class="primary" type="submit">Verify and enter code</button>
-      </form>
-      <button id="reset" type="button" hidden>Clear saved connection</button>
+      <div id="scan-start" class="onboarding">
+        <h1>Connect to your hub</h1>
+        <button id="scan" class="primary" type="button">Scan QR</button>
+        <details class="manual">
+          <summary>Manual connection</summary>
+          <p class="muted">Use the hub’s LAN HTTPS address. Get the SHA-256 fingerprint from the owner separately from the certificate file.</p>
+          <form id="enrollment" class="panel form">
+            <label>Hub HTTPS address
+              <input name="origin" type="url" placeholder="https://192.168.1.5:8788" maxlength="300" required>
+            </label>
+            <label>Public CA certificate
+              <input name="certificate" type="file" accept=".der,.cer,application/pkix-cert,application/octet-stream" required>
+            </label>
+            <label>CA SHA-256 fingerprint
+              <input name="fingerprint" type="text" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" pattern="[0-9a-fA-F]{64}" required>
+            </label>
+            <label>Viewer name
+              <input name="label" type="text" value="Android phone" maxlength="80" required>
+            </label>
+            <button class="primary" type="submit">Verify and enter code</button>
+          </form>
+        </details>
+      </div>
+      <section id="scan-confirm" class="onboarding" hidden>
+        <h1>Confirm connection</h1>
+        <p class="muted">Continue only if you scanned this code directly from the owner’s trusted hub display.</p>
+        <dl class="panel confirmation">
+          <dt>Hub address</dt>
+          <dd id="qr-origin"></dd>
+          <dt>CA SHA-256 from QR</dt>
+          <dd id="qr-fingerprint"></dd>
+        </dl>
+        <button id="confirm" class="primary" type="button">Connect</button>
+        <div class="scan-actions">
+          <button id="scan-again" type="button">Scan again</button>
+          <button id="discard" type="button">Cancel</button>
+        </div>
+      </section>
+      <button id="reset" type="button" hidden>Forget hub</button>
     </section>
 
     <section id="overview" hidden>
@@ -76,7 +97,7 @@
         </label>
         <button class="primary" type="submit">Reconnect</button>
       </form>
-      <button id="logout" class="danger" type="button">Log out of this phone</button>
+      <button id="logout" class="danger" type="button">Forget hub</button>
     </section>
     <p id="notice" class="notice" role="status" hidden></p>
   </main>

@@ -4,6 +4,9 @@
   "permissions": [
     "allow-connection-status",
     "allow-enroll-viewer",
+    "allow-scan-viewer",
+    "allow-confirm-viewer",
+    "allow-discard-scan",
     "allow-reconnect-viewer",
     "allow-logout-viewer",
     "allow-viewer-devices",

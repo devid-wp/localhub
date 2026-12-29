@@ -1,7 +1,7 @@
 //! Rust-only access to the Android code prompt and Keystore.
 use serde::Deserialize;
 use tauri::{
-    Manager, Runtime,
+    Manager, Runtime, Webview,
     plugin::{Builder, PluginHandle, TauriPlugin},
 };
 
@@ -28,8 +28,13 @@ pub enum Scan {
 }
 
 impl<R: Runtime> Secure<R> {
-    pub async fn scan_pairing(&self) -> Result<Scan, tauri::plugin::mobile::PluginInvokeError> {
-        self.0.run_mobile_plugin_async("scanPairing", ()).await
+    pub async fn scan_pairing(
+        &self,
+        webview: &Webview<R>,
+    ) -> Result<Scan, tauri::plugin::mobile::PluginInvokeError> {
+        self.0
+            .run_mobile_plugin_with_webview_async(webview, "scanPairing", ())
+            .await
     }
 
     pub async fn prompt(&self) -> Result<Option<String>, tauri::plugin::mobile::PluginInvokeError> {

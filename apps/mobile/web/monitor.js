@@ -14,6 +14,10 @@ export function startMonitor(client) {
   const enrollment = byId("enrollment");
   const relocate = byId("relocate");
   const reset = byId("reset");
+  const scan = byId("scan");
+  const scanAgain = byId("scan-again");
+  const confirm = byId("confirm");
+  const discard = byId("discard");
 
   let origin = null;
   let route = { screen: "overview" };
@@ -168,6 +172,13 @@ export function startMonitor(client) {
     }
   }
 
+  function showReview(data) {
+    byId("scan-start").hidden = Boolean(data);
+    byId("scan-confirm").hidden = !data;
+    text(byId("qr-origin"), data?.origin || "");
+    text(byId("qr-fingerprint"), data?.fingerprint || "");
+  }
+
   function connected(value) {
     origin = value;
     changingConnection = false;
@@ -186,6 +197,7 @@ export function startMonitor(client) {
     queued = false;
     routeRevision++;
     origin = null;
+    showReview(null);
     cards([]);
     graph([]);
     route = { screen: "overview" };
@@ -203,9 +215,8 @@ export function startMonitor(client) {
     }
   }
 
-  async function perform(form, operation) {
-    const button = form.querySelector("button[type=submit]");
-    if (button.disabled) return;
+  async function perform(button, operation, accept = connected) {
+    if (changingConnection || button.disabled) return;
     button.disabled = true;
     changingConnection = true;
     clearTimeout(timer);
@@ -215,7 +226,8 @@ export function startMonitor(client) {
     delete notice.dataset.poll;
     try {
       const value = await operation();
-      connected(value);
+      changingConnection = false;
+      accept(value);
     } catch (error) {
       changingConnection = false;
       if (error === "unauthorized") {
@@ -229,9 +241,27 @@ export function startMonitor(client) {
     }
   }
 
+  for (const button of [scan, scanAgain]) {
+    button.addEventListener("click", () => {
+      void perform(button, async () => {
+        showReview(null);
+        return client.scan();
+      }, showReview);
+    });
+  }
+  confirm.addEventListener("click", () => {
+    void perform(confirm, async () => {
+      try {
+        return await client.confirm();
+      } finally {
+        showReview(null);
+      }
+    });
+  });
+  discard.addEventListener("click", () => void perform(discard, client.discard, () => showReview(null)));
   enrollment.addEventListener("submit", event => {
     event.preventDefault();
-    void perform(enrollment, async () => {
+    void perform(enrollment.querySelector("button[type=submit]"), async () => {
       const fields = enrollment.elements;
       const value = await client.enroll(fields.origin.value, fields.certificate.files[0],
         fields.fingerprint.value, fields.label.value);
@@ -241,7 +271,7 @@ export function startMonitor(client) {
   });
   relocate.addEventListener("submit", event => {
     event.preventDefault();
-    void perform(relocate, () => client.reconnect(relocate.elements.origin.value));
+    void perform(relocate.querySelector("button[type=submit]"), () => client.reconnect(relocate.elements.origin.value));
   });
   byId("logout").addEventListener("click", () => void logout());
   reset.addEventListener("click", () => void logout());

@@ -1,25 +1,101 @@
-use localhub_viewer_client::{Failure, Monitor, VerifiedHub};
+use localhub_viewer_client::{Failure, Monitor, ScannedPairing, VerifiedHub};
 use serde_json::Value;
-use tauri::{State, Wry};
-use tauri_plugin_localhub_secure::Secure;
+use tauri::{State, Webview, Wry};
+use tauri_plugin_localhub_secure::{Scan, Secure};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Default)]
-pub struct Connection(Mutex<Option<Monitor>>);
+pub struct Connection(Mutex<Session>);
+
+#[derive(Default)]
+struct Session {
+    monitor: Option<Monitor>,
+    scanned: Option<ScannedPairing>,
+}
+
+impl Session {
+    async fn save(&mut self, secure: &Secure<Wry>, monitor: Monitor) -> Result<String, Failure> {
+        secure
+            .save(&monitor.credential_payload()?)
+            .await
+            .map_err(|_| Failure::Storage)?;
+        let origin = monitor.origin().to_owned();
+        self.monitor = Some(monitor);
+        Ok(origin)
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct Confirmation {
+    origin: String,
+    fingerprint: String,
+}
+
+#[tauri::command]
+pub async fn scan_viewer(
+    connection: State<'_, Connection>,
+    secure: State<'_, Secure<Wry>>,
+    webview: Webview<Wry>,
+) -> Result<Confirmation, Failure> {
+    let mut session = connection.0.lock().await;
+    if session.monitor.is_some() {
+        return Err(Failure::AlreadyPaired);
+    }
+    session.scanned = None;
+    let text = match secure
+        .scan_pairing(&webview)
+        .await
+        .map_err(|_| Failure::CameraUnavailable)?
+    {
+        Scan::Captured { text } => text,
+        Scan::Denied => return Err(Failure::CameraDenied),
+        Scan::Unavailable => return Err(Failure::CameraUnavailable),
+        Scan::Invalid => return Err(Failure::InvalidQr),
+        Scan::TimedOut => return Err(Failure::ScanTimedOut),
+        Scan::Cancelled => return Err(Failure::Cancelled),
+    };
+    let scanned = ScannedPairing::parse(&text)?;
+    let summary = Confirmation {
+        origin: scanned.origin().into(),
+        fingerprint: scanned.fingerprint(),
+    };
+    session.scanned = Some(scanned);
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn confirm_viewer(
+    connection: State<'_, Connection>,
+    secure: State<'_, Secure<Wry>>,
+) -> Result<String, Failure> {
+    let mut session = connection.0.lock().await;
+    if session.monitor.is_some() {
+        return Err(Failure::AlreadyPaired);
+    }
+    let scanned = session.scanned.take().ok_or(Failure::InvalidQr)?;
+    let paired = scanned.enroll("Android phone").await?;
+    session.save(&secure, paired).await
+}
+
+#[tauri::command]
+pub async fn discard_scan(connection: State<'_, Connection>) -> Result<(), Failure> {
+    connection.0.lock().await.scanned = None;
+    Ok(())
+}
 
 #[tauri::command]
 pub async fn connection_status(
     connection: State<'_, Connection>,
     secure: State<'_, Secure<Wry>>,
 ) -> Result<Option<String>, Failure> {
-    let mut monitor = connection.0.lock().await;
-    if monitor.is_none()
+    let mut session = connection.0.lock().await;
+    if session.monitor.is_none()
         && let Some(payload) = secure.load().await.map_err(|_| Failure::Storage)?
     {
-        *monitor = Some(Monitor::restore(&payload)?);
+        session.monitor = Some(Monitor::restore(&payload)?);
     }
-    Ok(monitor.as_ref().map(|m| m.origin().to_owned()))
+    Ok(session.monitor.as_ref().map(|m| m.origin().to_owned()))
 }
 
 #[tauri::command]
@@ -31,13 +107,14 @@ pub async fn enroll_viewer(
     fingerprint: String,
     label: String,
 ) -> Result<String, Failure> {
-    let mut monitor = connection.0.lock().await;
-    if monitor.is_some() {
+    let mut session = connection.0.lock().await;
+    if session.monitor.is_some() {
         return Err(Failure::AlreadyPaired);
     }
     if label.trim().is_empty() || label.len() > 80 || label.contains(char::is_control) {
         return Err(Failure::PairingRejected);
     }
+    session.scanned = None;
     let verified = VerifiedHub::connect(&origin, ca, &fingerprint).await?;
     let code = secure
         .prompt()
@@ -45,13 +122,7 @@ pub async fn enroll_viewer(
         .map_err(|_| Failure::Storage)?
         .ok_or(Failure::Cancelled)?;
     let paired = verified.pair(&label, &code).await?;
-    secure
-        .save(&paired.credential_payload()?)
-        .await
-        .map_err(|_| Failure::Storage)?;
-    let origin = paired.origin().to_owned();
-    *monitor = Some(paired);
-    Ok(origin)
+    session.save(&secure, paired).await
 }
 
 #[tauri::command]
@@ -60,20 +131,14 @@ pub async fn reconnect_viewer(
     secure: State<'_, Secure<Wry>>,
     origin: String,
 ) -> Result<String, Failure> {
-    let mut monitor = connection.0.lock().await;
-    let verified = monitor
-        .as_ref()
-        .ok_or(Failure::Unauthorized)?
-        .relocate(&origin)
-        .await?;
-    if verified.origin() != monitor.as_ref().ok_or(Failure::Unauthorized)?.origin() {
-        secure
-            .save(&verified.credential_payload()?)
-            .await
-            .map_err(|_| Failure::Storage)?;
+    let mut session = connection.0.lock().await;
+    let current = session.monitor.as_ref().ok_or(Failure::Unauthorized)?;
+    let verified = current.relocate(&origin).await?;
+    if verified.origin() != current.origin() {
+        return session.save(&secure, verified).await;
     }
     let origin = verified.origin().to_owned();
-    *monitor = Some(verified);
+    session.monitor = Some(verified);
     Ok(origin)
 }
 
@@ -82,8 +147,8 @@ pub async fn logout_viewer(
     connection: State<'_, Connection>,
     secure: State<'_, Secure<Wry>>,
 ) -> Result<(), Failure> {
-    let mut monitor = connection.0.lock().await;
-    *monitor = None;
+    let mut session = connection.0.lock().await;
+    *session = Session::default();
     secure.clear().await.map_err(|_| Failure::Storage)
 }
 
@@ -93,6 +158,7 @@ pub async fn viewer_devices(connection: State<'_, Connection>) -> Result<Vec<Val
         .0
         .lock()
         .await
+        .monitor
         .as_ref()
         .ok_or(Failure::Unauthorized)?
         .devices()
@@ -105,6 +171,7 @@ pub async fn viewer_device(connection: State<'_, Connection>, id: Uuid) -> Resul
         .0
         .lock()
         .await
+        .monitor
         .as_ref()
         .ok_or(Failure::Unauthorized)?
         .device(id)
@@ -120,6 +187,7 @@ pub async fn viewer_history(
         .0
         .lock()
         .await
+        .monitor
         .as_ref()
         .ok_or(Failure::Unauthorized)?
         .history(id)
