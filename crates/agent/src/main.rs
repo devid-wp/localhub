@@ -12,12 +12,12 @@ use uuid::Uuid;
 fn retry(failures: u32) -> Duration {
     Duration::from_secs((1u64 << failures.min(5)).min(30))
 }
-fn connection(id: Uuid) -> Result<(reqwest::Client, String, String), Error> {
+async fn connection(id: Uuid) -> Result<(reqwest::Client, String, String), Error> {
     let path = localhub_core::private_dir("agent")?.join("enrollment.json");
     Ok(if path.try_exists()? {
         let enrollment = localhub_agent::transport::Enrollment::load(&path, id)?;
-        let client = localhub_agent::transport::tls(&enrollment.origin, &enrollment.ca)?;
-        (client, enrollment.origin, enrollment.token)
+        let (client, origin) = enrollment.connection().await?;
+        (client, origin, enrollment.token)
     } else {
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -89,7 +89,7 @@ async fn doctor(id: Uuid) -> Result<(), Error> {
         "Agent state {} MiB available",
         stat.f_bavail.saturating_mul(stat.f_frsize) / 1048576
     );
-    let (client, origin, token) = connection(id)?;
+    let (client, origin, token) = connection(id).await?;
     let tls = origin.starts_with("https://");
     let path = if tls {
         format!("/api/v1/identity/{id}")
@@ -119,14 +119,22 @@ async fn doctor(id: Uuid) -> Result<(), Error> {
     Ok(())
 }
 async fn run(id: Uuid) -> Result<(), Error> {
-    let (client, origin, token) = connection(id)?;
-    let url = format!("{origin}/api/v1/metrics");
+    let (mut client, mut origin, token) = connection(id).await?;
+    let enrollment = if localhub_core::discovery::enabled()? && origin.starts_with("https://") {
+        Some(localhub_agent::transport::Enrollment::load(
+            &localhub_core::private_dir("agent")?.join("enrollment.json"),
+            id,
+        )?)
+    } else {
+        None
+    };
     let seconds = interval()?;
     let collector = localhub_agent::Collector::default();
     let mut failures = 0u32;
     loop {
         let start = Instant::now();
         let mut sample = collector.sample(id).await;
+        let url = format!("{origin}/api/v1/metrics");
         let submit = |s: &localhub_core::Snapshot| {
             client
                 .post(&url)
@@ -161,6 +169,16 @@ async fn run(id: Uuid) -> Result<(), Error> {
                 }
                 eprintln!("Retrying in {}s", delay.as_secs());
                 sleep(delay).await;
+                if let Some(enrollment) = &enrollment {
+                    if let Ok(Some((next, discovered))) = enrollment.discover().await {
+                        client = next;
+                        origin = discovered;
+                    } else {
+                        client =
+                            localhub_agent::transport::tls(&enrollment.origin, &enrollment.ca)?;
+                        origin.clone_from(&enrollment.origin);
+                    }
+                }
             }
         }
     }
@@ -169,6 +187,16 @@ async fn run(id: Uuid) -> Result<(), Error> {
 async fn main() -> Result<(), Error> {
     let mut args = env::args_os().skip(1);
     let cmd = args.next();
+    if cmd.as_deref().and_then(|arg| arg.to_str()) == Some("discover") && args.next().is_none() {
+        for endpoint in localhub_core::discovery::browse(None, Duration::from_secs(2)).await? {
+            println!(
+                "{}  {}  unverified",
+                endpoint.origin(),
+                endpoint.address.ip()
+            );
+        }
+        return Ok(());
+    }
     if cmd.as_deref().and_then(|arg| arg.to_str()) == Some("clipboard") {
         let args = args
             .map(|arg| arg.into_string().map_err(|_| "invalid argument"))
@@ -181,13 +209,14 @@ async fn main() -> Result<(), Error> {
         .filter(|_| args.next().is_none())
     else {
         return Err(
-            "usage: localhub-agent snapshot|run|pair|doctor|check|relocate|clipboard".into(),
+            "usage: localhub-agent snapshot|run|pair|doctor|check|relocate|discover|clipboard"
+                .into(),
         );
     };
     let id = device_id(localhub_core::state_dir()?)?;
     if cmd == "check" {
         interval()?;
-        connection(id)?;
+        connection(id).await?;
         println!("Agent configuration valid");
         return Ok(());
     }

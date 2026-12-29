@@ -13,6 +13,10 @@ base64 = { version = "0.22", optional = true }
 reqwest = { version = "0.12", default-features = false, optional = true }
 serde_json = { workspace = true, optional = true }
 
+mdns-sd = { version = "0.23.1", default-features = false, features = ["async"], optional = true }
+tokio = { workspace = true, optional = true }
+
 [features]
+lan-discovery = ["dep:mdns-sd", "dep:tokio"]
 clipboard-client = ["dep:reqwest", "dep:serde_json"]
 viewer-qr = ["dep:base64"]

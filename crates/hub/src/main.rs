@@ -275,6 +275,19 @@ async fn main() -> Result<(), Error> {
     if lan.is_some_and(|a| std::net::SocketAddr::V4(a) == addr) {
         return Err("LAN and loopback listeners must be distinct".into());
     }
+    let advertise = if localhub_core::discovery::enabled()? {
+        if !lan.is_some_and(|a| a.ip().is_private()) {
+            return Err("discovery requires a private LOCALHUB_LAN_ADDR".into());
+        }
+        Some(
+            std::env::var("LOCALHUB_LAN_HOST")
+                .ok()
+                .and_then(|host| localhub_core::discovery::dns_name(&host))
+                .ok_or("discovery requires a .local LOCALHUB_LAN_HOST in the TLS identity")?,
+        )
+    } else {
+        None
+    };
     let dir = localhub_core::private_dir("hub")?;
     let lock = std::fs::File::open(&dir)?;
     if mode != tls::Mode::Check {
@@ -324,6 +337,8 @@ async fn main() -> Result<(), Error> {
     let shutdown = async {
         tokio::select! {_=terminate.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
     };
+    let advertisement = Arc::new(tokio::sync::Mutex::new(None));
+    let publish = advertisement.clone();
     let serve = async move {
         if let Some((addr, config)) = transport {
             tokio::spawn(clipboard::cleanup(db.clone()));
@@ -358,6 +373,14 @@ async fn main() -> Result<(), Error> {
                         Err(err) => return Err(err),
                     }
                 };
+                if let Some(host) = advertise {
+                    match localhub_core::discovery::Advertisement::publish(addr, &host) {
+                        Ok(service) => *publish.lock().await = Some(service),
+                        Err(_) => {
+                            eprintln!("LAN discovery unavailable. Manual HTTPS remains available.")
+                        }
+                    }
+                }
                 eprintln!("TLS listening on {addr}");
                 axum_server::from_tcp_rustls(socket.into_std()?, config)?
                     .serve(lan.into_make_service_with_connect_info::<std::net::SocketAddr>())
@@ -370,6 +393,9 @@ async fn main() -> Result<(), Error> {
         Ok::<(), Error>(())
     };
     let result = tokio::select! {r=serve=>r,_=shutdown=>Ok(())};
+    if let Some(service) = advertisement.lock().await.take() {
+        service.withdraw().await;
+    }
     history.shutdown().await;
     result
 }

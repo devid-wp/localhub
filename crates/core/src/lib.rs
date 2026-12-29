@@ -211,3 +211,6 @@ pub mod clipboard;
 
 #[cfg(feature = "clipboard-client")]
 pub mod clipboard_client;
+
+#[cfg(feature = "lan-discovery")]
+pub mod discovery;

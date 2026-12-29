@@ -1,4 +1,4 @@
-use localhub_agent::transport::{Enrollment, tls};
+use localhub_agent::transport::Enrollment;
 use localhub_core::{
     Error,
     clipboard::{MAX_TEXT, Peer},
@@ -157,10 +157,10 @@ pub async fn run(id: Uuid, args: &[String]) -> Result<(), Error> {
         return Err("Pair this agent with a LAN HTTPS hub before using clipboard transfer".into());
     }
     let enrolled = Enrollment::load(&path, id)?;
-    let transport = tls(&enrolled.origin, &enrolled.ca)?;
+    let (transport, origin) = enrolled.connection().await?;
     let client = Client {
         client: &transport,
-        origin: &enrolled.origin,
+        origin: &origin,
         token: &enrolled.token,
         agent: Some(id),
     };

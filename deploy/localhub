@@ -33,7 +33,7 @@ while IFS= read -r line || [[ -n $line ]]; do
     value=${BASH_REMATCH[2]}
     case "$role/$key" in
         */XDG_STATE_HOME|*/LOCALHUB_TOKEN_FILE) [[ $value == /* ]] || die "Use an absolute path for $key" ;;
-        */LOCALHUB_ADDR|hub/LOCALHUB_LAN_ADDR|hub/LOCALHUB_LAN_HOST) ;;
+        */LOCALHUB_DISCOVERY|*/LOCALHUB_ADDR|hub/LOCALHUB_LAN_ADDR|hub/LOCALHUB_LAN_HOST) ;;
         hub/LOCALHUB_FINE_SECS|hub/LOCALHUB_COARSE_SECS|hub/LOCALHUB_FINE_HOURS|hub/LOCALHUB_COARSE_HOURS|hub/LOCALHUB_FLUSH_SECS) ;;
         agent/LOCALHUB_INTERVAL_SECS|agent/LOCALHUB_PROCESSES|agent/LOCALHUB_LOOPBACK) ;;
         *) die "Unknown configuration key in $config" ;;

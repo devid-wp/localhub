@@ -19,6 +19,10 @@ impl Resolve for LanResolver {
 }
 
 pub fn tls(origin: &str, ca: &[u8]) -> Result<Client, Error> {
+    tls_at(origin, ca, None)
+}
+
+fn tls_at(origin: &str, ca: &[u8], ip: Option<std::net::Ipv4Addr>) -> Result<Client, Error> {
     let url = Url::parse(origin).map_err(|_| "invalid HTTPS URL")?;
     if url.scheme() != "https"
         || !url.username().is_empty()
@@ -38,15 +42,21 @@ pub fn tls(origin: &str, ca: &[u8]) -> Result<Client, Error> {
     {
         return Err("expected a private IPv4 or loopback destination".into());
     }
-    Ok(Client::builder()
+    let mut builder = Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .dns_resolver(std::sync::Arc::new(LanResolver))
         .tls_built_in_root_certs(false)
-        .add_root_certificate(Certificate::from_der(ca)?)
-        .build()?)
+        .add_root_certificate(Certificate::from_der(ca)?);
+    if let Some(ip) = ip {
+        if !ip.is_private() {
+            return Err("discovery requires a private IPv4 candidate".into());
+        }
+        builder = builder.resolve(host, std::net::SocketAddr::from((ip, 0)));
+    }
+    Ok(builder.build()?)
 }
 
 use localhub_core::{atomic_write, fingerprint, private_dir};
@@ -139,22 +149,59 @@ impl Enrollment {
     }
 }
 
+impl Enrollment {
+    async fn identity_at(&self, client: &Client, origin: &str) -> bool {
+        client
+            .head(format!("{origin}/api/v1/identity/{}", self.device_id))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_millis(1300))
+            .send()
+            .await
+            .is_ok_and(|response| response.status() == reqwest::StatusCode::NO_CONTENT)
+    }
+
+    pub async fn discover(&self) -> Result<Option<(Client, String)>, Error> {
+        let url = Url::parse(&self.origin)?;
+        let Some(host) = url.host_str().and_then(localhub_core::discovery::dns_name) else {
+            return Ok(None);
+        };
+        for endpoint in localhub_core::discovery::browse(Some(&host), Duration::from_millis(1400))
+            .await?
+            .into_iter()
+            .take(4)
+        {
+            let origin = endpoint.origin();
+            let client = tls_at(&origin, &self.ca, Some(*endpoint.address.ip()))?;
+            if self.identity_at(&client, &origin).await {
+                return Ok(Some((client, origin)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn connection(&self) -> Result<(Client, String), Error> {
+        let client = tls(&self.origin, &self.ca)?;
+        if localhub_core::discovery::enabled()?
+            && !self.identity_at(&client, &self.origin).await
+            && let Ok(Some(discovered)) = self.discover().await
+        {
+            return Ok(discovered);
+        }
+        Ok((client, self.origin.clone()))
+    }
+}
+
 pub async fn relocate(id: Uuid) -> Result<(), Error> {
     let path = private_dir("agent")?.join("enrollment.json");
     let mut e = Enrollment::load(&path, id)?;
     let origin = prompt("New hub HTTPS URL")?
         .trim_end_matches('/')
         .to_string();
-    let response = tls(&origin, &e.ca)?
-        .head(format!("{origin}/api/v1/identity/{id}"))
-        .bearer_auth(&e.token)
-        .send()
-        .await
-        .map_err(|_| "TLS connection failed. Enrollment unchanged")?;
-    if response.status() != reqwest::StatusCode::NO_CONTENT {
-        return Err("device authorization failed. Enrollment unchanged".into());
-    }
     e.origin = origin;
+    let (client, verified) = e.connection().await?;
+    if !e.identity_at(&client, &verified).await {
+        return Err("device authorization or TLS validation failed. Enrollment unchanged".into());
+    }
     atomic_write(&path, &serde_json::to_vec(&e)?)?;
     println!("Verified new address. Restart the agent.");
     Ok(())
