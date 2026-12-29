@@ -3,7 +3,86 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111115">
   <title>LocalHub</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="main.js" type="module"></script>
 </head>
-<body><main><h1>LocalHub</h1></main></body>
+<body>
+  <header class="topbar">
+    <span class="brand">Local<span>Hub</span></span>
+    <output id="status" class="pill" data-state="wait" aria-live="polite">Starting</output>
+    <button id="refresh" class="icon-button" type="button" aria-label="Refresh telemetry" hidden>↻</button>
+  </header>
+  <main>
+    <section id="setup" hidden>
+      <h1>Connect to your hub</h1>
+      <p class="muted">Use the hub’s LAN HTTPS address. Get the SHA-256 fingerprint from the owner separately from the certificate file.</p>
+      <form id="enrollment" class="panel form">
+        <label>Hub HTTPS address
+          <input name="origin" type="url" placeholder="https://192.168.1.5:8788" maxlength="300" required>
+        </label>
+        <label>Public CA certificate
+          <input name="certificate" type="file" accept=".der,.cer,application/pkix-cert,application/octet-stream" required>
+        </label>
+        <label>CA SHA-256 fingerprint
+          <input name="fingerprint" type="text" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" pattern="[0-9a-fA-F]{64}" required>
+        </label>
+        <label>Viewer name
+          <input name="label" type="text" value="Android phone" maxlength="80" required>
+        </label>
+        <button class="primary" type="submit">Verify and enter code</button>
+      </form>
+      <button id="reset" type="button" hidden>Clear saved connection</button>
+    </section>
+
+    <section id="overview" hidden>
+      <div class="section-head">
+        <h1>Devices</h1>
+        <p id="count" class="muted"></p>
+      </div>
+      <p id="empty" class="empty panel" hidden>No devices have reported to this hub.</p>
+      <div id="cards" class="cards"></div>
+    </section>
+
+    <section id="detail" hidden>
+      <button id="back" class="back" type="button">‹ Devices</button>
+      <div class="section-head">
+        <h1 id="device-name">Device</h1>
+        <span id="device-state" class="pill" data-state="wait">Waiting</span>
+      </div>
+      <p id="device-meta" class="muted"></p>
+      <p id="detail-note" class="empty panel" hidden></p>
+      <div id="detail-data" hidden>
+        <section class="panel block">
+          <h2>Summary</h2>
+          <dl id="summary" class="metrics"></dl>
+        </section>
+        <section class="history">
+          <h2>Recent history</h2>
+          <p id="history-note" class="muted">Loading hub aggregates…</p>
+          <div id="graphs"></div>
+        </section>
+        <div id="advanced"></div>
+      </div>
+    </section>
+
+    <section id="settings" hidden>
+      <h1>Connection</h1>
+      <p class="muted">The hub certificate and hostname are checked on every new connection.</p>
+      <form id="relocate" class="panel form">
+        <label>Hub HTTPS address
+          <input name="origin" type="url" maxlength="300" required>
+        </label>
+        <button class="primary" type="submit">Reconnect</button>
+      </form>
+      <button id="logout" class="danger" type="button">Log out of this phone</button>
+    </section>
+    <p id="notice" class="notice" role="status" hidden></p>
+  </main>
+  <nav id="tabbar" class="tabbar" aria-label="Monitor" hidden>
+    <button id="tab-devices" class="tab" type="button" aria-current="page">Devices</button>
+    <button id="tab-connection" class="tab" type="button">Connection</button>
+  </nav>
+</body>
 </html>
