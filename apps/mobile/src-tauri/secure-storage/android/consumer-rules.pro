@@ -1,0 +1,1 @@
+-keep class io.localhub.secure.SecurePlugin { *; }

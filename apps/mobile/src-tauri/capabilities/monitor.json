@@ -1,5 +1,13 @@
 {
   "identifier": "monitor",
   "windows": ["main"],
-  "permissions": []
+  "permissions": [
+    "allow-connection-status",
+    "allow-enroll-viewer",
+    "allow-reconnect-viewer",
+    "allow-logout-viewer",
+    "allow-viewer-devices",
+    "allow-viewer-device",
+    "allow-viewer-history"
+  ]
 }
