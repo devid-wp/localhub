@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Only accept literal, allowlisted configuration. Never source a user file.
+set -euo pipefail
+umask 077
+die() { printf '%s\n' "$1" >&2; exit 1; }
+role=${1:-}
+case $role in hub|agent) ;; *) die 'Usage: localhub hub|agent status|health|logs|check|restart|start|stop|COMMAND' ;; esac
+shift
+action=${1:-status}
+if (($#)); then shift; fi
+unit=localhub-$role.service
+case $action in
+    status|restart|start|stop) exec systemctl --user --no-pager "$action" "$unit" ;;
+    logs) exec journalctl --user --no-pager -u "$unit" -n 80 ;;
+    health) action=doctor ;;
+    devices) [[ $role == hub ]] || die 'Use localhub hub devices'; action=status ;;
+esac
+for key in "${!LOCALHUB_@}"; do unset "$key"; done
+config=$HOME/.config/localhub/$role.conf
+export LOCALHUB_TOKEN_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/localhub/token"
+[[ -f $config && ! -L $config && -O $config && $(stat -c %a "$config") == 600 ]] ||
+    die "Expected a private regular file at $config (mode 600)"
+declare -A seen=()
+while IFS= read -r line || [[ -n $line ]]; do
+    [[ -z $line || $line == '#'* ]] && continue
+    [[ $line =~ ^([A-Z_]+)=(.+)$ ]] || die "Invalid assignment in $config"
+    key=${BASH_REMATCH[1]}
+    value=${BASH_REMATCH[2]}
+    case "$role/$key" in
+        */XDG_STATE_HOME|*/LOCALHUB_TOKEN_FILE) [[ $value == /* ]] || die "Use an absolute path for $key" ;;
+        */LOCALHUB_ADDR|hub/LOCALHUB_LAN_ADDR|hub/LOCALHUB_LAN_HOST) ;;
+        hub/LOCALHUB_FINE_SECS|hub/LOCALHUB_COARSE_SECS|hub/LOCALHUB_FINE_HOURS|hub/LOCALHUB_COARSE_HOURS|hub/LOCALHUB_FLUSH_SECS) ;;
+        agent/LOCALHUB_INTERVAL_SECS|agent/LOCALHUB_PROCESSES|agent/LOCALHUB_LOOPBACK) ;;
+        *) die "Unknown configuration key in $config" ;;
+    esac
+    [[ ! -v seen[$key] ]] || die "Duplicate $key in $config"
+    seen[$key]=1
+    export "$key=$value"
+done < "$config"
+binary=$HOME/.local/bin/localhub-$role
+case "$role/$action" in
+    hub/serve) exec "$binary" ;;
+    agent/serve) exec "$binary" run ;;
+    *) exec "$binary" "$action" "$@" ;;
+esac
