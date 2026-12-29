@@ -45,6 +45,7 @@ async fn run(id: Uuid) -> Result<(), Error> {
         let sample = snapshot(id).await;
         let result = client
             .post(&url)
+            .header("x-localhub-interval", seconds)
             .bearer_auth(&token)
             .json(&sample)
             .send()

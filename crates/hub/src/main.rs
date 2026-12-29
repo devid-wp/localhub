@@ -1,7 +1,7 @@
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
@@ -20,6 +20,7 @@ struct Entry {
     snapshot: Snapshot,
     last_seen_ms: u64,
     received: Instant,
+    timeout: Duration,
 }
 #[derive(serde::Serialize)]
 struct Device {
@@ -32,13 +33,20 @@ impl Entry {
         Device {
             snapshot: self.snapshot.clone(),
             last_seen_ms: self.last_seen_ms,
-            online: now.duration_since(self.received) < Duration::from_secs(10),
+            online: now.duration_since(self.received) < self.timeout,
         }
     }
 }
 type Store = Arc<RwLock<BTreeMap<Uuid, Entry>>>;
-async fn submit(State(db): State<Store>, Json(snapshot): Json<Snapshot>) -> StatusCode {
-    if !snapshot.valid() {
+async fn submit(
+    State(db): State<Store>,
+    headers: HeaderMap,
+    Json(snapshot): Json<Snapshot>,
+) -> StatusCode {
+    let Some(timeout) = heartbeat(&headers) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if !snapshot.valid() || now_ms().saturating_sub(snapshot.sampled_at_ms) > 60000 {
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
     let mut db = db.write().await;
@@ -51,6 +59,7 @@ async fn submit(State(db): State<Store>, Json(snapshot): Json<Snapshot>) -> Stat
             snapshot,
             last_seen_ms: now_ms(),
             received: Instant::now(),
+            timeout,
         },
     );
     StatusCode::NO_CONTENT
@@ -100,6 +109,23 @@ async fn main() -> Result<(), Error> {
     axum::serve(listener, router).await?;
     Ok(())
 }
+fn heartbeat(headers: &HeaderMap) -> Option<Duration> {
+    let seconds = match headers.get("x-localhub-interval") {
+        None => 3,
+        Some(v) => v.to_str().ok()?.parse::<u64>().ok()?,
+    };
+    (1..=86400)
+        .contains(&seconds)
+        .then(|| Duration::from_secs(seconds + (seconds * 2 + 1).clamp(7, 60)))
+}
+#[test]
+fn slow_interval() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-localhub-interval", "120".parse().unwrap());
+    assert_eq!(heartbeat(&headers), Some(Duration::from_secs(180)));
+    headers.insert("x-localhub-interval", "86401".parse().unwrap());
+    assert_eq!(heartbeat(&headers), None);
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +133,7 @@ mod tests {
     fn expiry() {
         let received = Instant::now();
         let entry = Entry {
+            timeout: heartbeat(&HeaderMap::new()).unwrap(),
             received,
             last_seen_ms: 1,
             snapshot: Snapshot {
