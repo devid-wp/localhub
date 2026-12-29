@@ -1,0 +1,13 @@
+[package]
+name = "localhub-hub"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+localhub-core.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+axum = { version = "0.8", default-features = false, features = ["json","tokio","http1"] }
+serde.workspace = true
+subtle = "2"
