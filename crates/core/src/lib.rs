@@ -85,12 +85,8 @@ pub fn address() -> Result<SocketAddr, Error> {
     Ok(addr)
 }
 pub fn token() -> Result<String, Error> {
-    let file =
-        std::fs::File::open(env::var_os("LOCALHUB_TOKEN_FILE").ok_or("set LOCALHUB_TOKEN_FILE")?)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
-        return Err("use a private token file (chmod 600)".into());
-    }
+    let path = env::var_os("LOCALHUB_TOKEN_FILE").ok_or("set LOCALHUB_TOKEN_FILE")?;
+    let file = private_file(Path::new(&path))?;
     let mut s = String::new();
     file.take(260).read_to_string(&mut s)?;
     let token = s.trim_end_matches(['\r', '\n']);
@@ -121,7 +117,7 @@ pub fn state_dir() -> Result<PathBuf, Error> {
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -131,18 +127,50 @@ pub fn private_dir(name: &str) -> Result<PathBuf, Error> {
         .recursive(true)
         .mode(0o700)
         .create(&path)?;
+    let parent = state_dir()?.symlink_metadata()?;
+    if !parent.is_dir()
+        || parent.uid() != rustix::process::getuid().as_raw()
+        || parent.mode() & 0o022 != 0
+    {
+        return Err("unsafe LocalHub state root".into());
+    }
     let meta = path.symlink_metadata()?;
-    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::getuid().as_raw()
+        || meta.permissions().mode() & 0o077 != 0
+    {
         return Err("LocalHub private directory must be mode 700".into());
     }
     Ok(path)
 }
-pub fn private_read(path: &Path) -> Result<Vec<u8>, Error> {
-    let meta = path.symlink_metadata()?;
-    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
-        return Err("LocalHub private file must be mode 600".into());
+pub fn private_file(path: &Path) -> Result<File, Error> {
+    use rustix::fs::OFlags;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::getuid().as_raw()
+        || meta.nlink() != 1
+        || meta.mode() & 0o077 != 0
+    {
+        return Err("expected an owner-only regular file (chmod 600)".into());
     }
-    Ok(fs::read(path)?)
+    Ok(file)
+}
+pub fn private_read(path: &Path) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    private_file(path)?.take(1048577).read_to_end(&mut bytes)?;
+    if bytes.len() > 1048576 {
+        return Err("state file exceeds 1 MiB".into());
+    }
+    Ok(bytes)
+}
+/// Linux CLOCK_BOOTTIME includes time spent suspended.
+pub fn boottime() -> std::time::Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let dir = path.parent().ok_or("missing state directory")?;

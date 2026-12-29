@@ -730,6 +730,7 @@ name = "localhub-core"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "rustix",
  "serde",
  "uuid",
 ]

@@ -4,7 +4,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use localhub_core::{Error, atomic_write, fingerprint, private_read};
+use localhub_core::{Error, atomic_write, boottime, fingerprint, private_read};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -16,7 +16,7 @@ use uuid::Uuid;
 pub struct Registry {
     path: PathBuf,
     pub tokens: BTreeMap<Uuid, String>,
-    codes: Vec<(String, Instant)>,
+    codes: Vec<(String, Duration)>,
     pub pairing: Budget,
     pub owner: Budget,
     agents: BTreeMap<std::net::IpAddr, Budget>,
@@ -61,10 +61,17 @@ impl Registry {
     }
     pub fn load(path: PathBuf) -> Result<Self, Error> {
         let tokens = if path.try_exists()? {
-            serde_json::from_slice(&private_read(&path)?)?
+            serde_json::from_slice(&private_read(&path)?).map_err(|_| "invalid device registry")?
         } else {
             BTreeMap::new()
         };
+        if tokens.len() > 256
+            || tokens.iter().any(|(id, h): (&Uuid, &String)| {
+                id.is_nil() || h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return Err("invalid device registry".into());
+        }
         Ok(Self {
             path,
             tokens,
@@ -81,18 +88,18 @@ impl Registry {
         Ok(())
     }
     fn issue(&mut self) -> Result<String, StatusCode> {
-        self.codes.retain(|(_, end)| *end > Instant::now());
+        self.codes.retain(|(_, end)| *end > boottime());
         if self.codes.len() >= 16 {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         let code = secret();
         self.codes.push((
             fingerprint(code.as_bytes()),
-            Instant::now() + Duration::from_secs(300),
+            boottime() + Duration::from_secs(300),
         ));
         Ok(code)
     }
-    fn consume(&mut self, code: &str, now: Instant) -> bool {
+    fn consume(&mut self, code: &str, now: Duration) -> bool {
         let hash = fingerprint(code.as_bytes());
         let Some(index) = self
             .codes
@@ -110,7 +117,7 @@ pub async fn issue(State(db): State<Store>) -> Result<String, StatusCode> {
 }
 pub async fn list(State(db): State<Store>) -> Json<Vec<Device>> {
     let db = db.read().await;
-    let now = Instant::now();
+    let now = boottime();
     Json(
         db.registry
             .tokens
@@ -144,7 +151,7 @@ pub async fn pair(
     if !db.registry.pairing.allow(20) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    if !db.registry.consume(&code, Instant::now()) {
+    if !db.registry.consume(&code, boottime()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     if device_id.is_nil()
@@ -170,10 +177,10 @@ mod tests {
     fn expiration_and_replay() {
         let mut registry = Registry::load(std::env::temp_dir().join(secret())).unwrap();
         let code = registry.issue().unwrap();
-        assert!(!registry.consume("invalid", Instant::now()));
-        assert!(registry.consume(&code, Instant::now()));
-        assert!(!registry.consume(&code, Instant::now()));
+        assert!(!registry.consume("invalid", boottime()));
+        assert!(registry.consume(&code, boottime()));
+        assert!(!registry.consume(&code, boottime()));
         let code = registry.issue().unwrap();
-        assert!(!registry.consume(&code, Instant::now() + Duration::from_secs(301)));
+        assert!(!registry.consume(&code, boottime() + Duration::from_secs(301)));
     }
 }

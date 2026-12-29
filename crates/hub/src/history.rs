@@ -367,6 +367,9 @@ pub struct History {
     dropped: Arc<AtomicU64>,
 }
 impl History {
+    pub fn validate_config() -> Result<(), Error> {
+        Config::load().map(|_| ())
+    }
     pub fn start(path: PathBuf) -> Result<Self, Error> {
         let config = Config::load()?;
         let (tx, rx) = mpsc::sync_channel(512);

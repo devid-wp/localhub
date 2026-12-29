@@ -71,7 +71,14 @@ fn prompt(label: &str) -> Result<String, Error> {
 pub async fn pair(device_id: Uuid) -> Result<(), Error> {
     let path = private_dir("agent")?.join("enrollment.json");
     let origin = prompt("Hub HTTPS URL")?.trim_end_matches('/').to_owned();
-    let ca = std::fs::read(prompt("Path to trusted ca.der")?)?;
+    use std::io::Read;
+    let mut ca = Vec::new();
+    std::fs::File::open(prompt("Path to trusted ca.der")?)?
+        .take(65537)
+        .read_to_end(&mut ca)?;
+    if ca.len() > 65536 {
+        return Err("CA too large".into());
+    }
     let expected = prompt("CA SHA-256 from the hub console")?;
     if fingerprint(&ca) != expected.to_ascii_lowercase() {
         return Err("CA fingerprint mismatch".into());
@@ -85,7 +92,7 @@ pub async fn pair(device_id: Uuid) -> Result<(), Error> {
     if code.len() != 64 || !code.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid code format".into());
     }
-    let response = client
+    let mut response = client
         .post(format!("{origin}/api/v1/pair"))
         .json(&serde_json::json!({"device_id":device_id,"code":code}))
         .send()
@@ -94,7 +101,14 @@ pub async fn pair(device_id: Uuid) -> Result<(), Error> {
     if !response.status().is_success() {
         return Err(format!("pairing rejected (HTTP {})", response.status().as_u16()).into());
     }
-    let token = response.text().await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if bytes.len() + chunk.len() > 64 {
+            return Err("oversized credential response".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let token = String::from_utf8(bytes).map_err(|_| "invalid credential encoding")?;
     if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid credential response".into());
     }
@@ -108,6 +122,41 @@ pub async fn pair(device_id: Uuid) -> Result<(), Error> {
         })?,
     )?;
     println!("Paired {device_id}");
+    Ok(())
+}
+
+impl Enrollment {
+    pub fn load(path: &std::path::Path, id: Uuid) -> Result<Self, Error> {
+        let e: Self = serde_json::from_slice(&localhub_core::private_read(path)?)
+            .map_err(|_| "malformed enrollment")?;
+        if e.device_id != id
+            || e.token.len() != 64
+            || !e.token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("invalid enrollment or mismatched device-id".into());
+        }
+        Ok(e)
+    }
+}
+
+pub async fn relocate(id: Uuid) -> Result<(), Error> {
+    let path = private_dir("agent")?.join("enrollment.json");
+    let mut e = Enrollment::load(&path, id)?;
+    let origin = prompt("New hub HTTPS URL")?
+        .trim_end_matches('/')
+        .to_string();
+    let response = tls(&origin, &e.ca)?
+        .head(format!("{origin}/api/v1/identity/{id}"))
+        .bearer_auth(&e.token)
+        .send()
+        .await
+        .map_err(|_| "TLS connection failed. Enrollment unchanged")?;
+    if response.status() != reqwest::StatusCode::NO_CONTENT {
+        return Err("device authorization failed. Enrollment unchanged".into());
+    }
+    e.origin = origin;
+    atomic_write(&path, &serde_json::to_vec(&e)?)?;
+    println!("Verified new address. Restart the agent.");
     Ok(())
 }
 

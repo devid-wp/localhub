@@ -16,7 +16,15 @@ fn read(path: &str) -> Option<String> {
 }
 
 pub fn device_id(dir: PathBuf) -> io::Result<Uuid> {
-    fs::create_dir_all(&dir)?;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() || meta.mode() & 0o022 != 0 {
+        return Err(io::Error::other("unsafe device state directory"));
+    }
     let path = dir.join("device-id");
     if !path.try_exists()? {
         let id = Uuid::new_v4();
@@ -30,13 +38,14 @@ pub fn device_id(dir: PathBuf) -> io::Result<Uuid> {
         file.sync_all()?;
         let result = fs::hard_link(&tmp, &path);
         fs::remove_file(tmp)?;
+        fs::File::open(&dir)?.sync_all()?;
         if let Err(e) = result
             && e.kind() != io::ErrorKind::AlreadyExists
         {
             return Err(e);
         }
     }
-    if !path.symlink_metadata()?.is_file() {
+    if !path.symlink_metadata()?.is_file() || path.symlink_metadata()?.nlink() != 1 {
         return Err(io::Error::other("invalid device-id path"));
     }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;

@@ -7,3 +7,4 @@ edition = "2024"
 serde.workspace = true
 uuid.workspace = true
 ring="0.17"
+rustix = { version="1", features=["fs","process","time"] }

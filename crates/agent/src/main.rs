@@ -13,11 +13,7 @@ fn retry(failures: u32) -> Duration {
 fn connection(id: Uuid) -> Result<(reqwest::Client, String, String), Error> {
     let path = localhub_core::private_dir("agent")?.join("enrollment.json");
     Ok(if path.try_exists()? {
-        let enrollment: localhub_agent::transport::Enrollment =
-            serde_json::from_slice(&localhub_core::private_read(&path)?)?;
-        if enrollment.device_id != id {
-            return Err("device-id does not match enrollment".into());
-        }
+        let enrollment = localhub_agent::transport::Enrollment::load(&path, id)?;
         let client = localhub_agent::transport::tls(&enrollment.origin, &enrollment.ca)?;
         (client, enrollment.origin, enrollment.token)
     } else {
@@ -34,6 +30,14 @@ fn connection(id: Uuid) -> Result<(reqwest::Client, String, String), Error> {
     })
 }
 fn interval() -> Result<u64, Error> {
+    for name in ["LOCALHUB_PROCESSES", "LOCALHUB_LOOPBACK"] {
+        if let Some(value) = env::var_os(name)
+            && value != "0"
+            && value != "1"
+        {
+            return Err(format!("{name} must be 0 or 1").into());
+        }
+    }
     let seconds = match env::var("LOCALHUB_INTERVAL_SECS") {
         Ok(v) => v.parse::<u64>()?,
         Err(env::VarError::NotPresent) => 3,
@@ -163,14 +167,23 @@ async fn run(id: Uuid) -> Result<(), Error> {
 async fn main() -> Result<(), Error> {
     let mut args = env::args_os().skip(1);
     let cmd = args.next();
-    let Some(cmd @ ("snapshot" | "run" | "pair" | "doctor")) = cmd
+    let Some(cmd @ ("snapshot" | "run" | "pair" | "doctor" | "check" | "relocate")) = cmd
         .as_deref()
         .and_then(|s| s.to_str())
         .filter(|_| args.next().is_none())
     else {
-        return Err("usage: localhub-agent snapshot|run|pair|doctor".into());
+        return Err("usage: localhub-agent snapshot|run|pair|doctor|check|relocate".into());
     };
     let id = device_id(localhub_core::state_dir()?)?;
+    if cmd == "check" {
+        interval()?;
+        connection(id)?;
+        println!("Agent configuration valid");
+        return Ok(());
+    }
+    if cmd == "relocate" {
+        return localhub_agent::transport::relocate(id).await;
+    }
     if cmd == "doctor" {
         return doctor(id).await;
     }

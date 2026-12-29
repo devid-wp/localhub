@@ -10,12 +10,8 @@ use axum::{
     response::Response,
     routing::{get, post},
 };
-use localhub_core::{Error, Snapshot, now_ms};
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use localhub_core::{Error, Snapshot, boottime, now_ms};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -23,7 +19,7 @@ use uuid::Uuid;
 struct Entry {
     snapshot: Snapshot,
     last_seen_ms: u64,
-    received: Instant,
+    received: Duration,
     timeout: Duration,
 }
 #[derive(serde::Serialize)]
@@ -34,12 +30,12 @@ struct Device {
     online: bool,
 }
 impl Entry {
-    fn view(&self, now: Instant) -> Device {
+    fn view(&self, now: Duration) -> Device {
         Device {
             device_id: self.snapshot.device_id,
             snapshot: Some(self.snapshot.clone()),
             last_seen_ms: Some(self.last_seen_ms),
-            online: now.duration_since(self.received) < self.timeout,
+            online: now.saturating_sub(self.received) < self.timeout,
         }
     }
 }
@@ -60,7 +56,7 @@ impl Database {
     fn len(&self) -> usize {
         self.ids().len()
     }
-    fn view(&self, id: Uuid, now: Instant) -> Device {
+    fn view(&self, id: Uuid, now: Duration) -> Device {
         self.entries
             .get(&id)
             .map(|e| e.view(now))
@@ -158,7 +154,7 @@ fn record(db: &mut Database, headers: HeaderMap, snapshot: Snapshot) -> StatusCo
         Entry {
             snapshot,
             last_seen_ms: at,
-            received: Instant::now(),
+            received: boottime(),
             timeout,
         },
     );
@@ -166,14 +162,14 @@ fn record(db: &mut Database, headers: HeaderMap, snapshot: Snapshot) -> StatusCo
 }
 async fn devices(State(db): State<Store>) -> Json<Vec<Device>> {
     let db = db.read().await;
-    let now = Instant::now();
+    let now = boottime();
     Json(db.ids().into_iter().map(|id| db.view(id, now)).collect())
 }
 async fn device(State(db): State<Store>, Path(id): Path<Uuid>) -> Result<Json<Device>, StatusCode> {
     let db = db.read().await;
     db.ids()
         .contains(&id)
-        .then(|| Json(db.view(id, Instant::now())))
+        .then(|| Json(db.view(id, boottime())))
         .ok_or(StatusCode::NOT_FOUND)
 }
 async fn authorize(
@@ -224,25 +220,46 @@ async fn main() -> Result<(), Error> {
         .skip(1)
         .map(|s| s.into_string().map_err(|_| "invalid argument"))
         .collect::<Result<Vec<_>, _>>()?;
-    if !args.is_empty() {
-        return cli::admin(&args).await;
+    let mode = match args.first().map(String::as_str) {
+        Some("check") if args.len() == 1 => tls::Mode::Check,
+        Some("reissue") if args.len() == 1 => tls::Mode::Reissue,
+        None => tls::Mode::Serve,
+        _ => return cli::admin(&args).await,
+    };
+    let owner = localhub_core::token()?;
+    let addr = localhub_core::address()?;
+    let lan = env_lan()?;
+    if lan.is_some_and(|a| std::net::SocketAddr::V4(a) == addr) {
+        return Err("LAN and loopback listeners must be distinct".into());
     }
     let dir = localhub_core::private_dir("hub")?;
     let lock = std::fs::File::open(&dir)?;
-    lock.try_lock().map_err(|_| "hub state already in use")?;
+    if mode != tls::Mode::Check {
+        lock.try_lock().map_err(|_| "hub state already in use")?;
+    }
+    history::History::validate_config()?;
+    let registry = registry::Registry::load(dir.join("devices.json"))?;
+    let transport = if let Some(bind) = lan {
+        Some((bind, tls::configure(&dir, bind, mode).await?))
+    } else {
+        if mode == tls::Mode::Reissue || std::env::var_os("LOCALHUB_LAN_HOST").is_some() {
+            return Err("set LOCALHUB_LAN_ADDR first".into());
+        }
+        None
+    };
+    if mode != tls::Mode::Serve {
+        println!("Hub configuration valid");
+        return Ok(());
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await?;
     let history = history::History::start(dir.join("history.sqlite3"))?;
-    let lan = std::env::var("LOCALHUB_LAN_ADDR")
-        .ok()
-        .map(|s| s.parse())
-        .transpose()?;
     let db = Arc::new(RwLock::new(Database {
         lan,
         history: history.clone(),
         entries: BTreeMap::new(),
-        registry: registry::Registry::load(dir.join("devices.json"))?,
+        registry,
     }));
-    let router = app(localhub_core::token()?, db.clone());
-    let listener = tokio::net::TcpListener::bind(localhub_core::address()?).await?;
+    let router = app(owner, db.clone());
     eprintln!("Listening on {}", listener.local_addr()?);
     let local = axum::serve(listener, router);
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -250,8 +267,7 @@ async fn main() -> Result<(), Error> {
         tokio::select! {_=terminate.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
     };
     let serve = async move {
-        if let Some(addr) = lan {
-            let config = tls::configure(&dir, addr).await?;
+        if let Some((addr, config)) = transport {
             let lan = Router::new()
                 .route("/health", get(|| async { "ok" }))
                 .route("/api/v1/metrics", post(remote))
@@ -260,19 +276,49 @@ async fn main() -> Result<(), Error> {
                 .layer(DefaultBodyLimit::max(16384))
                 .layer(middleware::from_fn_with_state(db.clone(), limit_lan))
                 .with_state(db);
-            let server = axum_server::bind_rustls(std::net::SocketAddr::V4(addr), config)
-                .serve(lan.into_make_service_with_connect_info::<std::net::SocketAddr>());
+            let server = async move {
+                let mut delay = 1;
+                let socket = loop {
+                    match tokio::net::TcpListener::bind(addr).await {
+                        Ok(socket) => break socket,
+                        Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                            if delay == 1 {
+                                eprintln!(
+                                    "Waiting for LAN address {addr}. Owner API remains available"
+                                );
+                            }
+                            tokio::time::sleep(Duration::from_secs(delay)).await;
+                            delay = (delay * 2).min(30)
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
+                eprintln!("TLS listening on {addr}");
+                axum_server::from_tcp_rustls(socket.into_std()?, config)?
+                    .serve(lan.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                    .await
+            };
             tokio::select! {r=local=>r?,r=server=>r?}
         } else {
             local.await?;
         }
         Ok::<(), Error>(())
     };
-    tokio::select! {r=serve=>r?,_=shutdown=>{}}
+    let result = tokio::select! {r=serve=>r,_=shutdown=>Ok(())};
     history.shutdown().await;
-    Ok(())
+    result
+}
+fn env_lan() -> Result<Option<std::net::SocketAddrV4>, Error> {
+    match std::env::var("LOCALHUB_LAN_ADDR") {
+        Ok(v) => Ok(Some(v.parse()?)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 fn heartbeat(headers: &HeaderMap) -> Option<Duration> {
+    if headers.get_all("x-localhub-interval").iter().count() > 1 {
+        return None;
+    }
     let seconds = match headers.get("x-localhub-interval") {
         None => 3,
         Some(v) => v.to_str().ok()?.parse::<u64>().ok()?,
@@ -294,7 +340,7 @@ mod tests {
     use super::*;
     #[test]
     fn expiry() {
-        let received = Instant::now();
+        let received = boottime();
         let entry = Entry {
             timeout: heartbeat(&HeaderMap::new()).unwrap(),
             received,
