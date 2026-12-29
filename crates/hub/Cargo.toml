@@ -16,6 +16,8 @@ rcgen = "0.14"
 serde_json.workspace=true
 reqwest = { version="0.12",default-features=false,features=["json","rustls-tls-manual-roots"] }
 time="0.3"
+x509-parser = "0.18"
+rustix = { version = "1", features = ["fs"] }
 rusqlite = "0.41"
 qrcode = { version = "0.14.1", default-features = false }
 futures-util = { version = "0.3", default-features = false }

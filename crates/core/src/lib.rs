@@ -214,3 +214,5 @@ pub mod clipboard_client;
 
 #[cfg(feature = "lan-discovery")]
 pub mod discovery;
+
+pub mod collector_health;

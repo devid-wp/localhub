@@ -46,6 +46,7 @@ impl Entry {
 struct Database {
     lan: Option<std::net::SocketAddrV4>,
     history: history::History,
+    tls_dates: Option<tls::CertificateDates>,
     entries: BTreeMap<Uuid, Entry>,
     records: devices::Records,
     events: events::Events,
@@ -107,13 +108,19 @@ fn authorized_device(db: &Database, headers: &HeaderMap, id: Uuid) -> bool {
                 .is_some_and(|expected| bool::from(expected.as_bytes().ct_eq(hash.as_bytes())))
         })
 }
-async fn identity(State(db): State<Store>, Path(id): Path<Uuid>, headers: HeaderMap) -> StatusCode {
+async fn identity(
+    State(db): State<Store>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, [(&'static str, String); 1]), StatusCode> {
     let db = db.read().await;
-    if authorized_device(&db, &headers, id) {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::UNAUTHORIZED
+    if !authorized_device(&db, &headers, id) {
+        return Err(StatusCode::UNAUTHORIZED);
     }
+    Ok((
+        StatusCode::NO_CONTENT,
+        [("x-localhub-server-time-ms", now_ms().to_string())],
+    ))
 }
 async fn remote(
     State(db): State<Store>,
@@ -124,11 +131,24 @@ async fn remote(
     if !authorized_device(&db, &headers, snapshot.device_id) {
         return StatusCode::UNAUTHORIZED;
     }
-    if db
+    let id = snapshot.device_id;
+    let fresh = db
         .entries
-        .get(&snapshot.device_id)
-        .is_some_and(|e| snapshot.sampled_at_ms <= e.snapshot.sampled_at_ms)
-    {
+        .get(&id)
+        .map(|entry| {
+            (
+                entry.snapshot.sampled_at_ms,
+                boottime().saturating_sub(entry.received) < entry.timeout,
+            )
+        })
+        .or_else(|| {
+            let saved = db.records.get(&id)?;
+            Some((
+                saved.sampled_at_ms?,
+                now_ms().saturating_sub(saved.last_seen_ms?) < 10_000,
+            ))
+        });
+    if fresh.is_some_and(|(previous, live)| live && snapshot.sampled_at_ms <= previous) {
         return StatusCode::CONFLICT;
     }
     // Keep the credential check and insertion under one lock so revocation cannot race them.
@@ -160,6 +180,23 @@ fn record(db: &mut Database, headers: HeaderMap, snapshot: Snapshot) -> StatusCo
     if db.len() >= 256 && !db.ids().contains(&snapshot.device_id) {
         return StatusCode::INSUFFICIENT_STORAGE;
     }
+    let mut values = headers
+        .get_all(localhub_core::collector_health::HEADER)
+        .iter();
+    let issues = match values.next() {
+        Some(value) if values.next().is_none() => {
+            let Some(issues) = value
+                .to_str()
+                .ok()
+                .and_then(localhub_core::collector_health::parse)
+            else {
+                return StatusCode::BAD_REQUEST;
+            };
+            issues
+        }
+        None => Vec::new(),
+        _ => return StatusCode::BAD_REQUEST,
+    };
     let at = now_ms();
     let id = snapshot.device_id;
     let kind = if db.registry.tokens.contains_key(&id) {
@@ -172,7 +209,7 @@ fn record(db: &mut Database, headers: HeaderMap, snapshot: Snapshot) -> StatusCo
         .get(&id)
         .cloned()
         .unwrap_or_else(|| devices::Record::new(kind, at));
-    let capabilities_changed = record.observe(&snapshot, at);
+    let capabilities_changed = record.observe(&snapshot, at, issues);
     db.update_record(id, record);
     db.history.record(&snapshot, at);
     db.entries.insert(
@@ -331,6 +368,7 @@ async fn main() -> Result<(), Error> {
     let db = Arc::new(RwLock::new(Database {
         lan,
         history: history.clone(),
+        tls_dates: transport.as_ref().map(|(_, (_, dates))| *dates),
         entries: BTreeMap::new(),
         records,
         events: events::Events::default(),
@@ -340,7 +378,14 @@ async fn main() -> Result<(), Error> {
     }));
     let router = app(owner, db.clone());
     eprintln!("Listening on {}", listener.local_addr()?);
-    let local = axum::serve(listener, router);
+    let (draining, mut local_draining) = tokio::sync::watch::channel(false);
+    let mut lan_draining = draining.subscribe();
+    let streams = db.read().await.events.closing();
+    let lan_handle = axum_server::Handle::new();
+    let lan_shutdown = lan_handle.clone();
+    let local = axum::serve(listener, router).with_graceful_shutdown(async move {
+        let _ = local_draining.wait_for(|stopping| *stopping).await;
+    });
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = async {
         tokio::select! {_=terminate.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
@@ -348,7 +393,7 @@ async fn main() -> Result<(), Error> {
     let advertisement = Arc::new(tokio::sync::Mutex::new(None));
     let publish = advertisement.clone();
     let serve = async move {
-        if let Some((addr, config)) = transport {
+        if let Some((addr, (config, _))) = transport {
             tokio::spawn(clipboard::cleanup(db.clone()));
             let lan = Router::new()
                 .route("/health", get(|| async { "ok" }))
@@ -372,7 +417,10 @@ async fn main() -> Result<(), Error> {
                                     "Waiting for LAN address {addr}. Owner API remains available"
                                 );
                             }
-                            tokio::time::sleep(Duration::from_secs(delay)).await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(delay)) => (),
+                                _ = lan_draining.wait_for(|stopping| *stopping) => return Ok(()),
+                            }
                             delay = (delay * 2).min(30)
                         }
                         Err(err) => return Err(err),
@@ -388,16 +436,29 @@ async fn main() -> Result<(), Error> {
                 }
                 eprintln!("TLS listening on {addr}");
                 axum_server::from_tcp_rustls(socket.into_std()?, config)?
+                    .handle(lan_handle)
                     .serve(lan.into_make_service_with_connect_info::<std::net::SocketAddr>())
                     .await
             };
-            tokio::select! {r=local=>r?,r=server=>r?}
+            tokio::try_join!(async { local.await }, server)?;
         } else {
             local.await?;
         }
         Ok::<(), Error>(())
     };
-    let result = tokio::select! {r=serve=>r,_=shutdown=>Ok(())};
+    tokio::pin!(serve);
+    let result = tokio::select! {
+        result = &mut serve => result,
+        _ = shutdown => {
+            streams.send_replace(true);
+            draining.send_replace(true);
+            lan_shutdown.graceful_shutdown(Some(Duration::from_secs(1)));
+            tokio::time::timeout(Duration::from_secs(2), &mut serve).await.unwrap_or_else(|_| {
+                eprintln!("Stopped serving after HTTP drain deadline");
+                Ok(())
+            })
+        }
+    };
     if let Some(service) = advertisement.lock().await.take() {
         service.withdraw().await;
     }

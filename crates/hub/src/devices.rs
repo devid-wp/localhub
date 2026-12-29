@@ -43,7 +43,9 @@ pub struct Record {
     pub name: Option<String>,
     hostname: Option<String>,
     pub last_seen_ms: Option<u64>,
-    sampled_at_ms: Option<u64>,
+    pub sampled_at_ms: Option<u64>,
+    #[serde(default)]
+    collector_issues: Vec<(String, localhub_core::collector_health::Failure)>,
     capabilities: Vec<Capability>,
     updated_ms: u64,
 }
@@ -56,12 +58,19 @@ impl Record {
             hostname: None,
             last_seen_ms: None,
             sampled_at_ms: None,
+            collector_issues: Vec::new(),
             capabilities: Vec::new(),
             updated_ms,
         }
     }
 
-    pub fn observe(&mut self, s: &Snapshot, at: u64) -> bool {
+    pub fn observe(
+        &mut self,
+        s: &Snapshot,
+        at: u64,
+        issues: Vec<(String, localhub_core::collector_health::Failure)>,
+    ) -> bool {
+        self.collector_issues = issues;
         self.hostname.clone_from(&s.hostname);
         self.last_seen_ms = Some(at);
         self.sampled_at_ms = Some(s.sampled_at_ms);
@@ -149,6 +158,14 @@ impl Database {
         item["state"] = self.lifecycle(id, now).into();
         item["authorized"] =
             (record.kind == Kind::Paired && self.registry.tokens.contains_key(&id)).into();
+        item["sensor_sample_stale"] =
+            (record.last_seen_ms.is_some() && self.lifecycle(id, now) != "healthy").into();
+        item["clock_skew_suspected"] = serde_json::json!(
+            record
+                .sampled_at_ms
+                .zip(record.last_seen_ms)
+                .map(|(sample, seen)| sample.abs_diff(seen) > 5000)
+        );
         item["clock_delta_ms"] = serde_json::json!(
             record
                 .sampled_at_ms
@@ -280,6 +297,7 @@ pub fn write_sample(db: &Connection, id: Uuid, record: &Record) -> Result<(), Er
                 merged.sampled_at_ms = old.sampled_at_ms;
                 merged.hostname = old.hostname;
                 merged.capabilities = old.capabilities;
+                merged.collector_issues = old.collector_issues;
             }
             return write(db, id, &merged);
         }

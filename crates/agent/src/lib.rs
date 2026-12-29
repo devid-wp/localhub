@@ -153,21 +153,44 @@ fn parse_nvidia(text: &str) -> Option<Vec<(Gpu, Graphics)>> {
         .collect();
     (!rows.is_empty()).then_some(rows)
 }
-async fn nvidia() -> Option<Vec<(Gpu, Graphics)>> {
-    let binary = std::env::split_paths(&std::env::var_os("PATH")?)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("nvidia-smi"))
-        .find(|p| p.is_file())?;
+type NvidiaSample = Vec<(Gpu, Graphics)>;
+use localhub_core::collector_health::Failure;
+
+async fn nvidia() -> Result<Option<NvidiaSample>, Failure> {
+    let Some(binary) = std::env::var_os("PATH").as_deref().and_then(|path| {
+        std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("nvidia-smi"))
+            .find(|p| p.is_file())
+    }) else {
+        return Ok(None);
+    };
     let query = "--query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed";
-    let job = tokio::process::Command::new(binary)
+    let mut child = tokio::process::Command::new(binary)
         .args([query, "--format=csv,noheader,nounits"])
         .kill_on_drop(true)
-        .output();
-    let out = timeout(Duration::from_secs(2), job).await.ok()?.ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_nvidia(std::str::from_utf8(&out.stdout).ok()?)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|_| Failure::Failed)?;
+    use tokio::io::AsyncReadExt;
+    let mut output = Vec::new();
+    let mut stdout = child.stdout.take().ok_or(Failure::Failed)?.take(32769);
+    timeout(Duration::from_secs(2), async {
+        stdout.read_to_end(&mut output).await?;
+        if output.len() > 32768 {
+            return Ok(false);
+        }
+        Ok::<_, std::io::Error>(child.wait().await?.success())
+    })
+    .await
+    .map_err(|_| Failure::Timeout)?
+    .map_err(|_| Failure::Failed)?
+    .then_some(())
+    .ok_or(Failure::Failed)?;
+    Ok(parse_nvidia(
+        std::str::from_utf8(&output).map_err(|_| Failure::Failed)?,
+    ))
 }
 
 // One thread and a bounded mailbox per blocking group. A stalled driver or
@@ -185,10 +208,16 @@ impl<T: Send + 'static> Worker<T> {
         });
         Self(tx)
     }
-    async fn get(&self) -> Option<T> {
+    async fn get(&self) -> Result<T, Failure> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.0.try_send(tx).ok()?;
-        timeout(Duration::from_millis(1500), rx).await.ok()?.ok()
+        self.0.try_send(tx).map_err(|err| match err {
+            std::sync::mpsc::TrySendError::Full(_) => Failure::Busy,
+            std::sync::mpsc::TrySendError::Disconnected(_) => Failure::Failed,
+        })?;
+        timeout(Duration::from_millis(1500), rx)
+            .await
+            .map_err(|_| Failure::Timeout)?
+            .map_err(|_| Failure::Failed)
     }
 }
 pub struct Collector {
@@ -214,6 +243,10 @@ impl Default for Collector {
 }
 impl Collector {
     pub async fn sample(&self, device_id: Uuid) -> Snapshot {
+        self.sample_report(device_id).await.0
+    }
+
+    pub async fn sample_report(&self, device_id: Uuid) -> (Snapshot, Vec<(&'static str, Failure)>) {
         let (rates, mounts, temperatures, batteries, graphics, nv, base) = tokio::join!(
             self.rates.get(),
             self.mounts.get(),
@@ -223,9 +256,21 @@ impl Collector {
             nvidia(),
             self.base.get()
         );
+        let issues = [
+            ("base", base.as_ref().err()),
+            ("rates", rates.as_ref().err()),
+            ("mounts", mounts.as_ref().err()),
+            ("temperatures", temperatures.as_ref().err()),
+            ("batteries", batteries.as_ref().err()),
+            ("graphics", graphics.as_ref().err()),
+            ("nvidia", nv.as_ref().err()),
+        ]
+        .into_iter()
+        .filter_map(|(group, failure)| failure.map(|&failure| (group, failure)))
+        .collect();
         let rates = rates.unwrap_or_default();
         let mut graphics = graphics.unwrap_or_default();
-        let nvidia = nv.map(|rows| {
+        let nvidia = nv.ok().flatten().map(|rows| {
             rows.into_iter()
                 .map(|(gpu, extra)| {
                     graphics.push(extra);
@@ -234,7 +279,7 @@ impl Collector {
                 .collect()
         });
         graphics.truncate(64);
-        let mut snapshot = base.unwrap_or_else(|| Snapshot {
+        let mut snapshot = base.unwrap_or_else(|_| Snapshot {
             version: 1,
             device_id,
             sampled_at_ms: now_ms(),
@@ -244,16 +289,16 @@ impl Collector {
         let advanced = Advanced {
             cores: rates.cores,
             load: sensors::load(),
-            temperatures: temperatures.flatten(),
+            temperatures: temperatures.ok().flatten(),
             ram_used_bytes: snapshot.ram.as_ref().and_then(used),
             swap_used_bytes: snapshot.swap.as_ref().and_then(used),
             memory_psi: read("/proc/pressure/memory").and_then(|s| sensors::pressure(&s)),
             io_psi: read("/proc/pressure/io").and_then(|s| sensors::pressure(&s)),
-            mounts: mounts.flatten(),
+            mounts: mounts.ok().flatten(),
             disks: rates.disks,
             interfaces: rates.interfaces,
             graphics: (!graphics.is_empty()).then_some(graphics),
-            batteries: batteries.flatten(),
+            batteries: batteries.ok().flatten(),
             processes: rates.processes,
         };
         snapshot.device_id = device_id;
@@ -261,7 +306,7 @@ impl Collector {
         snapshot.cpu_percent = rates.cpu;
         snapshot.nvidia = nvidia;
         snapshot.advanced = Some(advanced);
-        snapshot
+        (snapshot, issues)
     }
 }
 fn base_snapshot() -> Snapshot {

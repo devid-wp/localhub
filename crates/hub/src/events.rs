@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, broadcast},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch},
     time::{Interval, MissedTickBehavior},
 };
 use uuid::Uuid;
@@ -38,6 +38,7 @@ pub struct Events {
     tx: broadcast::Sender<Change>,
     owner: Arc<Semaphore>,
     viewer: Arc<Semaphore>,
+    closing: watch::Sender<bool>,
 }
 
 impl Default for Events {
@@ -47,10 +48,15 @@ impl Default for Events {
             tx,
             owner: Arc::new(Semaphore::new(SUBSCRIBERS_PER_ROLE)),
             viewer: Arc::new(Semaphore::new(SUBSCRIBERS_PER_ROLE)),
+            closing: watch::channel(false).0,
         }
     }
 }
 impl Events {
+    pub fn closing(&self) -> watch::Sender<bool> {
+        self.closing.clone()
+    }
+
     pub fn publish(&self, change: Change) {
         let _ = self.tx.send(change);
     }
@@ -109,6 +115,7 @@ struct Feed {
     rx: broadcast::Receiver<Change>,
     _permit: OwnedSemaphorePermit,
     tick: Interval,
+    closing: watch::Receiver<bool>,
     initial: Option<Event>,
     pending: VecDeque<Event>,
     states: BTreeMap<Uuid, &'static str>,
@@ -118,7 +125,7 @@ struct Feed {
 
 impl Feed {
     async fn next(&mut self) -> Option<Event> {
-        if self.done {
+        if self.done || *self.closing.borrow() {
             return None;
         }
         if let Some(initial) = self.initial.take() {
@@ -130,6 +137,7 @@ impl Feed {
             }
             tokio::select! {
                 biased;
+                _ = self.closing.changed() => return None,
                 _ = self.tick.tick() => {
                     let db = self.db.read().await;
                     if !self.scope.valid(&db) {
@@ -201,6 +209,7 @@ async fn open(db: Store, scope: Scope) -> Result<impl IntoResponse, StatusCode> 
     .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     // Subscribe and capture the initial view under the same read lock as publishers.
     let rx = current.events.tx.subscribe();
+    let closing = current.events.closing.subscribe();
     let now = localhub_core::boottime();
     let states = scope.states(&current, now);
     let storage = current.history.ready();
@@ -223,6 +232,7 @@ async fn open(db: Store, scope: Scope) -> Result<impl IntoResponse, StatusCode> 
         rx,
         _permit: permit,
         tick,
+        closing,
         initial: Some(initial),
         pending: VecDeque::new(),
         states,

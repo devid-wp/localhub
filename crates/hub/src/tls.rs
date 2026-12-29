@@ -54,13 +54,32 @@ impl Identity {
     }
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct CertificateDates {
+    pub ca_expires_unix: i64,
+    pub server_expires_unix: i64,
+}
+
+fn expires(der: &[u8]) -> Result<i64, Error> {
+    let (rest, cert) = x509_parser::parse_x509_certificate(der)
+        .map_err(|_| "could not read TLS certificate validity")?;
+    if !rest.is_empty() {
+        return Err("trailing data in TLS identity certificate".into());
+    }
+    Ok(cert.validity().not_after.timestamp())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
     Check,
     Serve,
     Reissue,
 }
-pub async fn configure(dir: &Path, addr: SocketAddrV4, mode: Mode) -> Result<RustlsConfig, Error> {
+pub async fn configure(
+    dir: &Path,
+    addr: SocketAddrV4,
+    mode: Mode,
+) -> Result<(RustlsConfig, CertificateDates), Error> {
     if !(addr.ip().is_private() || addr.ip().is_loopback()) || addr.port() == 0 {
         return Err("LOCALHUB_LAN_ADDR requires a private IPv4 address and port".into());
     }
@@ -133,5 +152,11 @@ pub async fn configure(dir: &Path, addr: SocketAddrV4, mode: Mode) -> Result<Rus
             fingerprint(&identity.server)
         );
     }
-    Ok(config)
+    Ok((
+        config,
+        CertificateDates {
+            ca_expires_unix: expires(&identity.ca)?,
+            server_expires_unix: expires(&identity.server)?,
+        },
+    ))
 }

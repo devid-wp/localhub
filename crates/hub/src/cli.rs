@@ -96,6 +96,30 @@ async fn doctor(report: &Value) -> Result<(), Error> {
         "SQLite ready={}   dropped={}   batch={}s",
         report["storage"], report["dropped"], report["flush_secs"]
     );
+    println!(
+        "Storage errors={}   Last durable batch Unix ms {}",
+        report["storage_errors"].as_u64().unwrap_or(0),
+        report["last_commit_ms"]
+            .as_u64()
+            .map_or_else(|| "unavailable".into(), |n| n.to_string())
+    );
+    if let Ok(info) = rustix::fs::statvfs(localhub_core::private_dir("hub")?) {
+        println!(
+            "Hub state available {} MiB",
+            info.f_frsize.saturating_mul(info.f_bavail) / 1048576
+        );
+    }
+    for field in ["ca_expires_unix", "server_expires_unix"] {
+        if let Some(epoch) = report["tls"][field].as_i64() {
+            let expires = time::OffsetDateTime::from_unix_timestamp(epoch)?;
+            let left = expires - time::OffsetDateTime::now_utc();
+            println!(
+                "{field}={epoch}   {}   {} days remaining",
+                expires.date(),
+                left.whole_days()
+            );
+        }
+    }
     for tier in report["tiers"].as_array().into_iter().flatten() {
         println!(
             "{}s aggregates retained {} hours",

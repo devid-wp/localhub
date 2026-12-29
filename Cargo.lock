@@ -783,6 +783,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
@@ -790,6 +791,7 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]

@@ -358,6 +358,20 @@ fn flush_all(
             ])?;
         }
     }
+    let max_retention = config
+        .tiers
+        .iter()
+        .map(|(_, age)| *age)
+        .max()
+        .unwrap_or_default();
+    tx.execute(
+        "DELETE FROM aggregates WHERE at<? AND step NOT IN (?,?)",
+        params![
+            now.saturating_sub(max_retention) as i64,
+            config.tiers[0].0 as i64,
+            config.tiers[1].0 as i64,
+        ],
+    )?;
     for (step, retention) in config.tiers {
         tx.execute(
             "DELETE FROM aggregates WHERE step=? AND at<?",
@@ -389,6 +403,8 @@ pub struct History {
     healthy: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     dirty: Arc<Mutex<Records>>,
+    last_commit_ms: Arc<AtomicU64>,
+    storage_errors: Arc<AtomicU64>,
 }
 impl History {
     pub fn ready(&self) -> bool {
@@ -403,6 +419,8 @@ impl History {
         let (tx, rx) = mpsc::sync_channel(512);
         let healthy = Arc::new(AtomicBool::new(false));
         let dropped = Arc::new(AtomicU64::new(0));
+        let last_commit_ms = Arc::new(AtomicU64::new(0));
+        let storage_errors = Arc::new(AtomicU64::new(0));
         let dirty = Arc::new(Mutex::new(Records::new()));
         let (startup_tx, startup_rx) = oneshot::channel();
         let instance = Self {
@@ -411,6 +429,8 @@ impl History {
             healthy: healthy.clone(),
             dropped: dropped.clone(),
             dirty: dirty.clone(),
+            last_commit_ms: last_commit_ms.clone(),
+            storage_errors: storage_errors.clone(),
         };
         std::thread::Builder::new()
             .name("history".into())
@@ -428,34 +448,42 @@ impl History {
                 };
                 let mut data = Buffers::default();
                 let mut next = Instant::now();
+                let mut maintenance = Instant::now();
+                let mut warned = false;
                 loop {
                     if Instant::now() >= next {
                         let records = std::mem::take(&mut *dirty.lock().unwrap());
-                        let result = (|| -> Result<(), Error> {
-                            if db.is_none() {
-                                let connection = open(&path)?;
-                                db = Some(connection)
-                            }
-                            flush_all(
-                                db.as_mut().ok_or("database unavailable")?,
-                                &mut data.pending,
-                                &records,
-                                config,
-                                now_ms(),
-                            )
-                        })();
-                        let was_healthy = healthy.swap(result.is_ok(), Ordering::Relaxed);
-                        if result.is_err() {
-                            let mut incoming = dirty.lock().unwrap();
-                            for (id, record) in records {
-                                if incoming.len() < 768 {
-                                    incoming.entry(id).or_insert(record);
+                        if db.is_none() || Instant::now() >= maintenance
+                            || !data.pending.is_empty() || !records.is_empty()
+                        {
+                            let result = (|| -> Result<(), Error> {
+                                if db.is_none() {
+                                    db = Some(open(&path)?);
                                 }
+                                flush_all(
+                                    db.as_mut().ok_or("database unavailable")?,
+                                    &mut data.pending, &records, config, now_ms(),
+                                )
+                            })();
+                            healthy.store(result.is_ok(), Ordering::Relaxed);
+                            if result.is_ok() {
+                                maintenance = Instant::now() + config.flush.max(Duration::from_secs(60));
+                                last_commit_ms.store(now_ms(), Ordering::Relaxed);
+                                warned = false;
+                            } else {
+                                storage_errors.fetch_add(1, Ordering::Relaxed);
+                                let mut incoming = dirty.lock().unwrap();
+                                for (id, record) in records {
+                                    if incoming.len() < 768 {
+                                        incoming.entry(id).or_insert(record);
+                                    }
+                                }
+                                if !warned {
+                                    eprintln!("History or registry storage unavailable. Retrying at the next batch.");
+                                    warned = true;
+                                }
+                                db = None;
                             }
-                            if was_healthy || db.is_none() {
-                                eprintln!("History storage unavailable. Retrying at next batch.")
-                            }
-                            db = None;
                         }
                         next = Instant::now() + config.flush;
                     }
@@ -467,8 +495,9 @@ impl History {
                         }
                         Ok(Message::Read(id, w, reply)) => {
                             let result = data.query(db.as_ref(), id, w);
-                            if result.is_err() {
+                            if result.is_err() && db.is_some() {
                                 healthy.store(false, Ordering::Relaxed);
+                                storage_errors.fetch_add(1, Ordering::Relaxed);
                             }
                             let _ = reply.send(result);
                         }
@@ -486,6 +515,9 @@ impl History {
                                 dirty.lock().unwrap().remove(&id);
                                 Ok(())
                             })();
+                            if result.is_err() {
+                                storage_errors.fetch_add(1, Ordering::Relaxed);
+                            }
                             let _ = reply.send(result);
                         }
                         Ok(Message::Shutdown(reply)) => {
@@ -536,8 +568,25 @@ impl History {
     }
     pub async fn shutdown(&self) {
         let (tx, rx) = oneshot::channel();
-        if self.tx.try_send(Message::Shutdown(tx)).is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+        let drained = async {
+            let mut message = Message::Shutdown(tx);
+            loop {
+                match self.tx.try_send(message) {
+                    Ok(()) => break,
+                    Err(mpsc::TrySendError::Full(next)) => {
+                        message = next;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
+                }
+            }
+            let _ = rx.await;
+        };
+        if tokio::time::timeout(Duration::from_secs(3), drained)
+            .await
+            .is_err()
+        {
+            eprintln!("Timed out draining history and registry storage");
         }
     }
 }
@@ -546,7 +595,10 @@ pub async fn status(State(store): State<Store>) -> Json<serde_json::Value> {
     let h = &db.history;
     Json(serde_json::json!({
         "lan": db.lan,
-        "storage": h.healthy.load(Ordering::Relaxed),
+        "storage": h.ready(),
+        "storage_errors": h.storage_errors.load(Ordering::Relaxed),
+        "last_commit_ms": Some(h.last_commit_ms.load(Ordering::Relaxed)).filter(|ms| *ms != 0),
+        "tls": db.tls_dates,
         "dropped": h.dropped.load(Ordering::Relaxed),
         "tiers": h.config.tiers,
         "flush_secs": h.config.flush.as_secs()
@@ -557,7 +609,8 @@ pub async fn query(
     Path(id): Path<Uuid>,
     Query(range): Query<Range>,
 ) -> Result<Json<Vec<Point>>, StatusCode> {
-    store.read().await.history.clone().points(id, range).await
+    let history = store.read().await.history.clone();
+    history.points(id, range).await
 }
 
 impl History {

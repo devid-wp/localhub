@@ -1,7 +1,7 @@
 mod clipboard;
 
 use localhub_agent::{device_id, snapshot};
-use localhub_core::Error;
+use localhub_core::{Error, collector_health};
 use std::{env, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -12,11 +12,25 @@ use uuid::Uuid;
 fn retry(failures: u32) -> Duration {
     Duration::from_secs((1u64 << failures.min(5)).min(30))
 }
-async fn connection(id: Uuid) -> Result<(reqwest::Client, String, String), Error> {
+fn reconnect_delay(id: Uuid, failures: u32) -> Duration {
+    let base = retry(failures).as_millis() as u64;
+    let seed = (id.as_u128() as u64).rotate_right(failures % 64);
+    Duration::from_millis((base * (750 + seed % 501) / 1000).min(30_000))
+}
+
+async fn connection(id: Uuid, probe: bool) -> Result<(reqwest::Client, String, String), Error> {
     let path = localhub_core::private_dir("agent")?.join("enrollment.json");
     Ok(if path.try_exists()? {
         let enrollment = localhub_agent::transport::Enrollment::load(&path, id)?;
-        let (client, origin) = enrollment.connection().await?;
+        let (client, origin) = if probe {
+            enrollment.connection().await?
+        } else {
+            let origin = enrollment.origin.clone();
+            (
+                localhub_agent::transport::tls(&origin, &enrollment.ca)?,
+                origin,
+            )
+        };
         (client, origin, enrollment.token)
     } else {
         let client = reqwest::Client::builder()
@@ -53,7 +67,10 @@ fn interval() -> Result<u64, Error> {
 }
 async fn doctor(id: Uuid) -> Result<(), Error> {
     println!("Device {id}  interval {}s", interval()?);
-    let snapshot = snapshot(id).await;
+    let (snapshot, issues) = localhub_agent::Collector::default().sample_report(id).await;
+    for (group, failure) in issues {
+        println!("Collector {group} {}", failure.label());
+    }
     let data = serde_json::to_value(&snapshot)?;
     for key in ["cpu_percent", "ram", "swap", "root_disk", "nvidia"] {
         println!(
@@ -89,7 +106,7 @@ async fn doctor(id: Uuid) -> Result<(), Error> {
         "Agent state {} MiB available",
         stat.f_bavail.saturating_mul(stat.f_frsize) / 1048576
     );
-    let (client, origin, token) = connection(id).await?;
+    let (client, origin, token) = connection(id, true).await?;
     let tls = origin.starts_with("https://");
     let path = if tls {
         format!("/api/v1/identity/{id}")
@@ -113,13 +130,24 @@ async fn doctor(id: Uuid) -> Result<(), Error> {
         "Authenticated over {}",
         if tls { "verified TLS" } else { "loopback HTTP" }
     );
+    if let Some(server_ms) = response
+        .headers()
+        .get("x-localhub-server-time-ms")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+    {
+        println!(
+            "Hub minus agent wall clock at response {} ms",
+            server_ms - localhub_core::now_ms() as i64
+        );
+    }
     if !snapshot.valid() {
         return Err("invalid collector output".into());
     }
     Ok(())
 }
 async fn run(id: Uuid) -> Result<(), Error> {
-    let (mut client, mut origin, token) = connection(id).await?;
+    let (mut client, mut origin, token) = connection(id, true).await?;
     let enrollment = if localhub_core::discovery::enabled()? && origin.starts_with("https://") {
         Some(localhub_agent::transport::Enrollment::load(
             &localhub_core::private_dir("agent")?.join("enrollment.json"),
@@ -131,17 +159,37 @@ async fn run(id: Uuid) -> Result<(), Error> {
     let seconds = interval()?;
     let collector = localhub_agent::Collector::default();
     let mut failures = 0u32;
+    let mut previous_issues = Vec::new();
     loop {
         let start = Instant::now();
-        let mut sample = collector.sample(id).await;
+        let (mut sample, issues) = collector.sample_report(id).await;
+        if issues != previous_issues {
+            for (group, failure) in &issues {
+                eprintln!("Collector {group} {}", failure.label());
+            }
+            if issues.is_empty() {
+                eprintln!("Collectors recovered");
+            }
+            previous_issues = issues;
+        }
+        let diagnostic = (!previous_issues.is_empty()).then(|| {
+            previous_issues
+                .iter()
+                .map(|(group, failure)| format!("{group}:{}", failure.label()))
+                .collect::<Vec<_>>()
+                .join(",")
+        });
         let url = format!("{origin}/api/v1/metrics");
         let submit = |s: &localhub_core::Snapshot| {
-            client
+            let mut request = client
                 .post(&url)
                 .header("x-localhub-interval", seconds)
                 .bearer_auth(&token)
-                .json(s)
-                .send()
+                .json(s);
+            if let Some(value) = &diagnostic {
+                request = request.header(collector_health::HEADER, value);
+            }
+            request.send()
         };
         let mut result = submit(&sample).await;
         if result
@@ -157,19 +205,29 @@ async fn run(id: Uuid) -> Result<(), Error> {
                     eprintln!("Hub reconnected")
                 }
                 failures = 0;
-                sleep_until(start + Duration::from_secs(seconds)).await;
+                let period = Duration::from_secs(seconds);
+                let now = Instant::now();
+                let target = start + period;
+                sleep_until(if target > now { target } else { now + period }).await;
             }
             other => {
-                let delay = retry(failures);
+                let status = other.as_ref().ok().map(|r| r.status().as_u16());
+                let delay = match status {
+                    Some(401 | 403) => Duration::from_secs(30),
+                    Some(409 | 422) => Duration::from_secs(seconds.min(30)),
+                    _ => reconnect_delay(id, failures),
+                };
                 failures = failures.saturating_add(1);
                 match other {
                     Ok(r) => eprintln!("Hub returned HTTP {}", r.status().as_u16()),
                     Err(e) if e.is_timeout() => eprintln!("Hub request timed out"),
                     Err(_) => eprintln!("Hub request failed"),
                 }
-                eprintln!("Retrying in {}s", delay.as_secs());
+                eprintln!("Retrying in {:.1}s", delay.as_secs_f64());
                 sleep(delay).await;
-                if let Some(enrollment) = &enrollment {
+                if matches!(status, None | Some(500 | 502 | 503 | 504))
+                    && let Some(enrollment) = &enrollment
+                {
                     if let Ok(Some((next, discovered))) = enrollment.discover().await {
                         client = next;
                         origin = discovered;
@@ -216,7 +274,8 @@ async fn main() -> Result<(), Error> {
     let id = device_id(localhub_core::state_dir()?)?;
     if cmd == "check" {
         interval()?;
-        connection(id).await?;
+        localhub_core::discovery::enabled()?;
+        connection(id, false).await?;
         println!("Agent configuration valid");
         return Ok(());
     }
