@@ -318,23 +318,26 @@ fn flush(
     now: u64,
 ) -> Result<(), Error> {
     let tx = db.transaction()?;
-    for (&(id, step, at), delta) in pending.iter() {
-        let key = id.to_string();
-        let previous: Option<String> = tx
-            .query_row(
-                "SELECT data FROM aggregates WHERE device=? AND step=? AND at=?",
-                params![key, step as i64, at as i64],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut total = delta.clone();
-        if let Some(json) = previous {
-            total.merge(&serde_json::from_str(&json)?);
+    {
+        let mut read =
+            tx.prepare_cached("SELECT data FROM aggregates WHERE device=? AND step=? AND at=?")?;
+        let mut write = tx.prepare_cached("INSERT OR REPLACE INTO aggregates VALUES(?,?,?,?)")?;
+        for (&(id, step, at), delta) in pending.iter() {
+            let key = id.to_string();
+            let previous: Option<String> = read
+                .query_row(params![key, step as i64, at as i64], |r| r.get(0))
+                .optional()?;
+            let mut total = delta.clone();
+            if let Some(json) = previous {
+                total.merge(&serde_json::from_str(&json)?);
+            }
+            write.execute(params![
+                key,
+                step as i64,
+                at as i64,
+                serde_json::to_string(&total)?
+            ])?;
         }
-        tx.execute(
-            "INSERT OR REPLACE INTO aggregates VALUES(?,?,?,?)",
-            params![key, step as i64, at as i64, serde_json::to_string(&total)?],
-        )?;
     }
     for (step, retention) in config.tiers {
         tx.execute(
@@ -342,10 +345,7 @@ fn flush(
             params![step as i64, now.saturating_sub(retention) as i64],
         )?;
     }
-    tx.execute(
-        "DELETE FROM aggregates WHERE step NOT IN (?,?)",
-        params![config.tiers[0].0 as i64, config.tiers[1].0 as i64],
-    )?;
+
     tx.commit()?;
     pending.clear();
     Ok(())
@@ -385,7 +385,12 @@ impl History {
                     if Instant::now() >= next {
                         let result = (|| -> Result<(), Error> {
                             if db.is_none() {
-                                db = Some(open(&path)?)
+                                let connection = open(&path)?;
+                                connection.execute(
+                                    "DELETE FROM aggregates WHERE step NOT IN (?,?)",
+                                    params![config.tiers[0].0 as i64, config.tiers[1].0 as i64],
+                                )?;
+                                db = Some(connection)
                             }
                             flush(
                                 db.as_mut().ok_or("database unavailable")?,

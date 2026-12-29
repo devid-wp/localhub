@@ -145,9 +145,16 @@ fn parse_nvidia(text: &str) -> Option<Vec<(Gpu, Graphics)>> {
     (!rows.is_empty()).then_some(rows)
 }
 async fn nvidia() -> Option<Vec<(Gpu, Graphics)>> {
-    let out=timeout(Duration::from_secs(2),tokio::process::Command::new("nvidia-smi")
-.args(["--query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed","--format=csv,noheader,nounits"])
-.kill_on_drop(true).output()).await.ok()?.ok()?;
+    let binary = std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("nvidia-smi"))
+        .find(|p| p.is_file())?;
+    let query = "--query-gpu=index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,fan.speed";
+    let job = tokio::process::Command::new(binary)
+        .args([query, "--format=csv,noheader,nounits"])
+        .kill_on_drop(true)
+        .output();
+    let out = timeout(Duration::from_secs(2), job).await.ok()?.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -175,89 +182,98 @@ impl<T: Send + 'static> Worker<T> {
         timeout(Duration::from_millis(1500), rx).await.ok()?.ok()
     }
 }
-#[derive(Default)]
-struct Hardware {
-    temperatures: Option<Vec<Temperature>>,
-    batteries: Option<Vec<Battery>>,
-    graphics: Vec<Graphics>,
-}
 pub struct Collector {
     rates: Worker<rates::Rates>,
     mounts: Worker<Option<Vec<Mount>>>,
-    hardware: Worker<Hardware>,
+    temperatures: Worker<Option<Vec<Temperature>>>,
+    batteries: Worker<Option<Vec<Battery>>>,
+    graphics: Worker<Vec<Graphics>>,
+    base: Worker<Snapshot>,
 }
 impl Default for Collector {
     fn default() -> Self {
         let mut sampler = rates::Sampler::default();
         Self {
+            base: Worker::new(base_snapshot),
             rates: Worker::new(move || sampler.sample()),
             mounts: Worker::new(sensors::mounts),
-            hardware: Worker::new(|| Hardware {
-                temperatures: sensors::temperatures(),
-                batteries: sensors::batteries(),
-                graphics: sensors::amd(std::path::Path::new("/sys/class/drm")),
-            }),
+            temperatures: Worker::new(sensors::temperatures),
+            batteries: Worker::new(sensors::batteries),
+            graphics: Worker::new(|| sensors::amd(std::path::Path::new("/sys/class/drm"))),
         }
     }
 }
 impl Collector {
     pub async fn sample(&self, device_id: Uuid) -> Snapshot {
-        let (rates, mounts, hardware, nv) = tokio::join!(
+        let (rates, mounts, temperatures, batteries, graphics, nv, base) = tokio::join!(
             self.rates.get(),
             self.mounts.get(),
-            self.hardware.get(),
-            nvidia()
+            self.temperatures.get(),
+            self.batteries.get(),
+            self.graphics.get(),
+            nvidia(),
+            self.base.get()
         );
         let rates = rates.unwrap_or_default();
-        let mut hw = hardware.unwrap_or_default();
+        let mut graphics = graphics.unwrap_or_default();
         let nvidia = nv.map(|rows| {
             rows.into_iter()
                 .map(|(gpu, extra)| {
-                    hw.graphics.push(extra);
+                    graphics.push(extra);
                     gpu
                 })
                 .collect()
         });
-        hw.graphics.truncate(64);
-        let mem = read("/proc/meminfo").unwrap_or_default();
-        let ram = memory(&mem, "MemTotal:", "MemAvailable:");
-        let swap = memory(&mem, "SwapTotal:", "SwapFree:");
+        graphics.truncate(64);
+        let mut snapshot = base.unwrap_or_else(|| Snapshot {
+            version: 1,
+            device_id,
+            sampled_at_ms: now_ms(),
+            ..Default::default()
+        });
         let used = |c: &Capacity| c.total_bytes.checked_sub(c.available_bytes);
         let advanced = Advanced {
             cores: rates.cores,
             load: sensors::load(),
-            temperatures: hw.temperatures,
-            ram_used_bytes: ram.as_ref().and_then(used),
-            swap_used_bytes: swap.as_ref().and_then(used),
+            temperatures: temperatures.flatten(),
+            ram_used_bytes: snapshot.ram.as_ref().and_then(used),
+            swap_used_bytes: snapshot.swap.as_ref().and_then(used),
             memory_psi: read("/proc/pressure/memory").and_then(|s| sensors::pressure(&s)),
             io_psi: read("/proc/pressure/io").and_then(|s| sensors::pressure(&s)),
             mounts: mounts.flatten(),
             disks: rates.disks,
             interfaces: rates.interfaces,
-            graphics: (!hw.graphics.is_empty()).then_some(hw.graphics),
-            batteries: hw.batteries,
+            graphics: (!graphics.is_empty()).then_some(graphics),
+            batteries: batteries.flatten(),
             processes: rates.processes,
         };
-        Snapshot {
-            version: 1,
-            device_id,
-            sampled_at_ms: now_ms(),
-            cpu_percent: rates.cpu,
-            nvidia,
-            advanced: Some(advanced),
-            hostname: read("/proc/sys/kernel/hostname"),
-            kernel: read("/proc/sys/kernel/osrelease"),
-            os: read("/etc/os-release").and_then(|s| {
-                s.lines().find_map(|l| {
-                    l.strip_prefix("PRETTY_NAME=")
-                        .map(|v| v.trim_matches('"').to_owned())
-                })
-            }),
-            uptime_seconds: read("/proc/uptime").and_then(|s| s.split('.').next()?.parse().ok()),
-            ram,
-            swap,
-            root_disk: disk(),
-        }
+        snapshot.device_id = device_id;
+        snapshot.sampled_at_ms = now_ms();
+        snapshot.cpu_percent = rates.cpu;
+        snapshot.nvidia = nvidia;
+        snapshot.advanced = Some(advanced);
+        snapshot
+    }
+}
+fn base_snapshot() -> Snapshot {
+    let mem = read("/proc/meminfo").unwrap_or_default();
+    let ram = memory(&mem, "MemTotal:", "MemAvailable:");
+    let swap = memory(&mem, "SwapTotal:", "SwapFree:");
+    Snapshot {
+        version: 1,
+        hostname: read("/proc/sys/kernel/hostname"),
+        kernel: read("/proc/sys/kernel/osrelease"),
+        os: read("/etc/os-release").and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("PRETTY_NAME=")
+                    .map(|v| v.trim_matches('"').to_owned())
+            })
+        }),
+        uptime_seconds: read("/proc/uptime").and_then(|s| s.split('.').next()?.parse().ok()),
+        ram,
+        swap,
+        root_disk: disk(),
+        ..Default::default()
     }
 }
 pub async fn snapshot(id: Uuid) -> Snapshot {
