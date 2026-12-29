@@ -203,3 +203,6 @@ pub fn fingerprint(bytes: &[u8]) -> String {
 
 mod advanced;
 pub use advanced::*;
+
+#[cfg(feature = "viewer-qr")]
+pub mod viewer_qr;

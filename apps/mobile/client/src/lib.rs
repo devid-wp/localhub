@@ -1,5 +1,8 @@
 //! The monitor's fixed LAN HTTPS operations. Credentials never appear in URLs or errors.
-use localhub_core::fingerprint;
+use localhub_core::{
+    fingerprint, now_ms,
+    viewer_qr::{Invalid, Pairing},
+};
 use reqwest::{
     Certificate, Client, RequestBuilder, Response, StatusCode, Url,
     dns::{Addrs, Name, Resolve, Resolving},
@@ -29,6 +32,12 @@ pub enum Failure {
     Storage,
     Cancelled,
     AlreadyPaired,
+    InvalidQr,
+    QrExpired,
+    QrFingerprint,
+    CameraDenied,
+    CameraUnavailable,
+    ScanTimedOut,
 }
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -166,6 +175,48 @@ impl VerifiedHub {
             ca: self.ca,
             token,
         })
+    }
+}
+
+pub struct ScannedPairing {
+    pairing: Pairing,
+    hub: Hub,
+}
+
+fn qr_error(error: Invalid) -> Failure {
+    match error {
+        Invalid::Format => Failure::InvalidQr,
+        Invalid::Address => Failure::Address,
+        Invalid::Expiry => Failure::QrExpired,
+        Invalid::Fingerprint => Failure::QrFingerprint,
+    }
+}
+
+impl ScannedPairing {
+    // Only parses and builds a TLS client. No network activity occurs before confirmation.
+    pub fn parse(text: &str) -> Result<Self> {
+        let pairing = Pairing::decode(text, now_ms()).map_err(qr_error)?;
+        let hub = Hub::new(&pairing.origin(), &pairing.ca)?;
+        Ok(Self { pairing, hub })
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.hub.origin
+    }
+
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&self.pairing.ca)
+    }
+
+    pub async fn enroll(self, label: &str) -> Result<Monitor> {
+        self.pairing.validate(now_ms()).map_err(qr_error)?;
+        send(self.hub.client.head(self.hub.url("/health"))).await?;
+        self.pairing.validate(now_ms()).map_err(qr_error)?;
+        let verified = VerifiedHub {
+            hub: self.hub,
+            ca: self.pairing.ca,
+        };
+        verified.pair(label, &self.pairing.code).await
     }
 }
 

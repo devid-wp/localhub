@@ -201,6 +201,7 @@ fn app(token: String, db: Store) -> Router {
         .route("/admin/history", get(history::status))
         .route("/admin/code", post(registry::issue))
         .route("/admin/viewer-code", post(viewers::issue))
+        .route("/admin/viewer-qr", post(viewers::issue_qr))
         .route("/admin/viewers", get(viewers::list))
         .route(
             "/admin/viewers/{id}",

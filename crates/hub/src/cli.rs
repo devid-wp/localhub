@@ -1,4 +1,8 @@
-use localhub_core::{Error, now_ms};
+use localhub_core::{
+    Error, fingerprint, now_ms,
+    viewer_qr::{MAX_TEXT, Pairing},
+};
+use qrcode::{EcLevel, QrCode, render::unicode::Dense1x2};
 use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
@@ -126,12 +130,49 @@ async fn doctor(report: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+fn symbol(text: &str) -> Result<QrCode, Error> {
+    let qr = QrCode::with_error_correction_level(text, EcLevel::M)?;
+    if qr.width() > 133 {
+        return Err("Pairing QR exceeds the terminal size limit".into());
+    }
+    Ok(qr)
+}
+
+async fn viewer_qr(mut response: reqwest::Response) -> Result<(), Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > MAX_TEXT - body.len() {
+            return Err("Pairing QR exceeds the payload size limit".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let text = std::str::from_utf8(&body)?;
+    let pairing = Pairing::decode(text, now_ms())?;
+    let qr = symbol(text)?;
+    let rendered = qr.render::<Dense1x2>().build();
+    println!(
+        "Scan from this trusted display. Connect to {}.",
+        pairing.origin()
+    );
+    println!("CA SHA-256  {}", fingerprint(&pairing.ca));
+    println!(
+        "Expires in {}s. Requires {} terminal columns.",
+        pairing.expires_at_ms.saturating_sub(now_ms()) / 1000,
+        qr.width() + 8
+    );
+    for row in rendered.lines() {
+        println!("\x1b[30;47m{row}\x1b[0m");
+    }
+    Ok(())
+}
+
 pub async fn admin(args: &[String]) -> Result<(), Error> {
     let base = format!("http://{}", localhub_core::address()?);
     let api = format!("{base}/api/v1/devices");
     let client = client().build()?;
-    const USAGE: &str = "usage: localhub-hub [doctor|status|metrics UUID|history UUID [STEP]|code|list|revoke UUID|viewer-code|viewer-list|viewer-revoke UUID]";
+    const USAGE: &str = "usage: localhub-hub [doctor|status|metrics UUID|history UUID [STEP]|code|list|revoke UUID|viewer-code|viewer-qr|viewer-list|viewer-revoke UUID]";
     let request = match args {
+        [cmd] if cmd == "viewer-qr" => client.post(format!("{base}/admin/viewer-qr")),
         [cmd] if cmd == "viewer-code" => client.post(format!("{base}/admin/viewer-code")),
         [cmd] if cmd == "viewer-list" => client.get(format!("{base}/admin/viewers")),
         [cmd, id] if cmd == "viewer-revoke" => {
@@ -177,6 +218,7 @@ pub async fn admin(args: &[String]) -> Result<(), Error> {
                 );
             }
         }
+        "viewer-qr" => viewer_qr(response).await?,
         "code" | "viewer-code" => println!("{}", response.text().await?),
         "doctor" => doctor(&response.json().await?).await?,
         "metrics" => metrics(&response.json().await?)?,
@@ -184,4 +226,50 @@ pub async fn admin(args: &[String]) -> Result<(), Error> {
         _ => (),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_qr_decodes() {
+        let cert = rcgen::generate_simple_self_signed(vec!["Test fixture".into()]).unwrap();
+        let pairing = Pairing {
+            address: "192.168.7.10:8788".parse().unwrap(),
+            expires_at_ms: 5000,
+            ca: cert.cert.der().to_vec(),
+            code: format!("lhvc_{}", "1f".repeat(32)),
+        };
+        let text = pairing.encode(1).unwrap();
+        let qr = symbol(&text).unwrap();
+        let terminal = qr.render::<Dense1x2>().build();
+        let rows = terminal.lines().collect::<Vec<_>>();
+        let width = rows[0].chars().count();
+        assert_eq!(width, qr.width() + 8);
+        let scale = 4;
+        let mut pixels = Vec::new();
+        for row in &rows {
+            for dark in ["▀█", "▄█"] {
+                let scanline = row
+                    .chars()
+                    .flat_map(|cell| {
+                        std::iter::repeat_n(if dark.contains(cell) { 0 } else { 255 }, scale)
+                    })
+                    .collect::<Vec<_>>();
+                for _ in 0..scale {
+                    pixels.extend(&scanline);
+                }
+            }
+        }
+        let mut decoder = quircs::Quirc::default();
+        let decoded = decoder
+            .identify(width * scale, rows.len() * 2 * scale, &pixels)
+            .next()
+            .unwrap()
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(decoded.payload, text.as_bytes());
+    }
 }

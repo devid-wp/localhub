@@ -9,12 +9,15 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
-use localhub_core::{Error, atomic_write, boottime, fingerprint, now_ms, private_read};
+use localhub_core::{
+    Error, atomic_write, boottime, fingerprint, now_ms, private_dir, private_read,
+    viewer_qr::{LIFETIME_SECS, Pairing},
+};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-const CODE_TTL: Duration = Duration::from_secs(300);
+const CODE_TTL: Duration = Duration::from_secs(LIFETIME_SECS);
 const MAX_VIEWERS: usize = 64;
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -274,6 +277,28 @@ pub async fn issue(State(db): State<Store>) -> Result<impl IntoResponse, StatusC
         [(header::CACHE_CONTROL, "no-store")],
         db.viewers.issue(boottime())?,
     ))
+}
+
+pub async fn issue_qr(State(db): State<Store>) -> Result<impl IntoResponse, StatusCode> {
+    let mut db = db.write().await;
+    let address = db
+        .lan
+        .filter(|addr| addr.ip().is_private())
+        .ok_or(StatusCode::CONFLICT)?;
+    let ca = private_dir("hub")
+        .and_then(|dir| private_read(&dir.join("ca.der")))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let now = now_ms();
+    let pairing = Pairing {
+        address,
+        expires_at_ms: now + LIFETIME_SECS * 1000,
+        code: db.viewers.issue(boottime())?,
+        ca,
+    };
+    let text = pairing
+        .encode(now)
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], text))
 }
 
 pub async fn list(State(db): State<Store>) -> Json<Vec<Listing>> {
