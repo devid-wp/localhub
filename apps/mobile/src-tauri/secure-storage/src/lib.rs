@@ -16,7 +16,22 @@ struct Payload {
     payload: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Scan {
+    Captured { text: String },
+    Cancelled,
+    Denied,
+    TimedOut,
+    Unavailable,
+    Invalid,
+}
+
 impl<R: Runtime> Secure<R> {
+    pub async fn scan_pairing(&self) -> Result<Scan, tauri::plugin::mobile::PluginInvokeError> {
+        self.0.run_mobile_plugin_async("scanPairing", ()).await
+    }
+
     pub async fn prompt(&self) -> Result<Option<String>, tauri::plugin::mobile::PluginInvokeError> {
         let result: Code = self.0.run_mobile_plugin_async("promptCode", ()).await?;
         Ok(result.code)

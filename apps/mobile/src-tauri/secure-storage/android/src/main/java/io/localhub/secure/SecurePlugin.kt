@@ -2,6 +2,7 @@ package io.localhub.secure
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.pm.PackageManager
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -14,16 +15,20 @@ import android.view.inputmethod.EditorInfo
 import android.webkit.WebView
 import android.widget.EditText
 import android.widget.FrameLayout
+import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.google.zxing.client.android.Intents
+import com.journeyapps.barcodescanner.ScanOptions
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.KeyStore
@@ -94,6 +99,51 @@ class SecurePlugin(private val activity: Activity) : Plugin(activity) {
         } catch (_: Exception) {
             invoke.reject("Credential storage unavailable")
         }
+    }
+
+    @Command
+    fun scanPairing(invoke: Invoke) {
+        if (!activity.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            scanResult(invoke, "unavailable")
+            return
+        }
+        val options = ScanOptions()
+            .setCaptureActivity(PairingScannerActivity::class.java)
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt("Scan a pairing QR from the LocalHub owner’s display")
+            .setBeepEnabled(false)
+            .setBarcodeImageEnabled(false)
+            .setTimeout(60_000)
+            .addExtra(Intents.Scan.SHOW_MISSING_CAMERA_PERMISSION_DIALOG, false)
+        startActivityForResult(invoke, options.createScanIntent(activity), "pairingScanned")
+    }
+
+    @ActivityCallback
+    fun pairingScanned(invoke: Invoke, result: ActivityResult) {
+        val data = result.data
+        when {
+            data?.getBooleanExtra(Intents.Scan.MISSING_CAMERA_PERMISSION, false) == true ->
+                scanResult(invoke, "denied")
+            data?.getBooleanExtra(Intents.Scan.TIMEOUT, false) == true ->
+                scanResult(invoke, "timed_out")
+            result.resultCode != Activity.RESULT_OK ->
+                scanResult(invoke, "cancelled")
+            else -> {
+                val value = data?.getStringExtra(Intents.Scan.RESULT)
+                if (value == null || value.length > 1_200 || !value.startsWith("LHQ1:")) {
+                    scanResult(invoke, "invalid")
+                } else {
+                    scanResult(invoke, "captured", value)
+                }
+            }
+        }
+    }
+
+    private fun scanResult(invoke: Invoke, status: String, value: String? = null) {
+        invoke.resolve(JSObject().apply {
+            put("status", status)
+            if (value != null) put("text", value)
+        })
     }
 
     @Command

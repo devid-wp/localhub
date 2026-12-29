@@ -1,1 +1,12 @@
-<manifest />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <activity android:name="com.journeyapps.barcodescanner.CaptureActivity"
+                  tools:node="remove" />
+        <activity android:name="io.localhub.secure.PairingScannerActivity"
+                  android:exported="false"
+                  android:hardwareAccelerated="true"
+                  android:screenOrientation="portrait"
+                  android:theme="@style/zxing_CaptureTheme" />
+    </application>
+</manifest>
