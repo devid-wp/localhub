@@ -1,10 +1,10 @@
 # LocalHub
 
-Linux telemetry over loopback HTTP with optional private LAN HTTPS. Requires a current stable Rust toolchain
+LocalHub Core 3.0 is a headless Rust hub and Linux agent for telemetry and local clipboard transfer over loopback HTTP or private LAN HTTPS. Requires a current stable Rust toolchain
 with Cargo, a C compiler for ring, a native linker, pkg-config and SQLite 3
 development files. Check SQLite discovery with `pkg-config --modversion sqlite3`. Runs as your user. No cloud service is involved.
 
-The Android monitor pairs over LAN HTTPS using `localhub hub viewer-qr` on
+The optional Android monitor pairs over LAN HTTPS using `localhub hub viewer-qr` on
 the owner’s trusted display. See the [Android build and pairing guide](apps/mobile/README.md).
 
 ## Local clipboard
@@ -123,7 +123,7 @@ snapshot command needs no token. Set `LOCALHUB_ADDR` for both processes to
 change the loopback IP and port (default `127.0.0.1:8787`). The agent bypasses
 proxies and refuses redirects.
 
-## Core 2.0 commands
+## Core 3.0 commands
 
 While the processes are running, use the hub owner's shell for the hub
 commands. Run the agent check on the machine that collects telemetry.
@@ -132,7 +132,10 @@ commands. Run the agent check on the machine that collects telemetry.
 target/release/localhub-agent doctor
 target/release/localhub-hub doctor
 target/release/localhub-hub status
+target/release/localhub-hub inventory
 read -rp 'Device UUID? ' id
+target/release/localhub-hub inspect "$id"
+target/release/localhub-hub rename "$id" "Workshop computer"
 target/release/localhub-hub metrics "$id"
 target/release/localhub-hub history "$id" 0
 target/release/localhub-hub history "$id" 60
@@ -144,6 +147,15 @@ connection and credentials without submitting a heartbeat. The hub checks
 owner access, the SQLite worker, retention settings and the TLS listener if
 enabled. `status` includes local and enrolled devices. `list` shows enrollments.
 `metrics` suppresses historical readings for offline devices.
+
+The persistent inventory reports the owner's display name, observed
+hostname and capabilities, last receipt time, clock delta and current
+lifecycle. A restart keeps the inventory and marks devices disconnected
+until they submit a fresh heartbeat. At the heartbeat deadline a device
+becomes stale, then disconnected after another 60 seconds. `revoke UUID`
+removes the enrollment and drops its pending clipboard transfers.
+`forget UUID` removes an offline, unenrolled inventory entry and preserves
+numeric history. Revoke an enrolled device explicitly before forgetting it.
 
 By default, the agent omits loopback traffic and process lists. To inspect
 one sample with both enabled, run the command below. To keep the settings,
@@ -175,9 +187,10 @@ stores numeric aggregates keyed by UUID. Process names, PIDs, mount paths and
 raw snapshots stay out of the database. Revoking a credential stops submissions.
 Historical points remain available to the owner until they expire.
 
-**Changing bucket widths removes rows for widths no longer configured.**
-Back up the database with the hub stopped before changing widths. On SIGINT
-or SIGTERM the hub attempts a final flush. An abrupt stop can lose the current
+When bucket widths change, the obsolete widths age out using the longest
+configured retention. The same database stores inventory metadata. On
+SIGINT or SIGTERM the hub stops accepting requests, closes streams, and
+drains the history and inventory writer within a bounded shutdown window. An abrupt stop can lose the current
 batch. If SQLite is unavailable, live telemetry and recent history can still
 work. The worker retries on its batch schedule. Check the dropped sample
 counter with `localhub-hub doctor` after prolonged storage problems.
@@ -295,45 +308,32 @@ restart. Run pair with a new code to replace it.
 - [ ] Revoke while the laptop is running. Confirm HTTP 401, including after
   another hub restart. Stop both processes.
 
+
 ## Architecture and protocol
 
-- `crates/core` defines the v1 JSON snapshot, validation and shared configuration.
-  Timestamps are Unix milliseconds, uptime is seconds, capacities are bytes,
-  utilization is percent and temperatures are Celsius. Unknown readings are null.
-- `crates/agent` stores a UUID in
-  `${XDG_STATE_HOME:-$HOME/.local/state}/localhub/device-id`. CPU usage uses two
-  /proc/stat readings 250 ms apart initially, then successive samples. Idle
-  and I/O wait are excluded from busy time. Memory comes from /proc/meminfo. Root disk availability uses
-  statvfs blocks available to ordinary users. Optional nvidia-smi has a 2 s timeout.
-  The agent samples every 3 s by default (`LOCALHUB_INTERVAL_SECS`, 1–86400).
-  Failed submissions trigger fresh samples after 1, 2, 4, 8, 16, then 30 s.
-  SIGINT or SIGTERM stops the agent.
-- `crates/hub` uses Axum and Tokio. It keeps the latest submission per UUID
-  in memory for up to 256 devices. Each response includes `device_id`, `snapshot`,
-  `last_seen_ms` and `online`. Treat offline readings as historical. The agent
-  sends `x-localhub-interval` in seconds (default 3). Expiry is the interval
-  plus twice the interval + 1 second of grace, with grace bounded to 7–60 seconds.
-  The default expires after 10 seconds. Only enrolled UUIDs and SHA-256 hashes
-  of random device credentials persist in the registry. Restart clears live readings
-  and returns enrolled devices offline with null snapshot and last-seen fields.
-
-The following table covers loopback. Owner credentials authorize the private
-reads, local submissions for unenrolled UUIDs, and CLI administration.
-
-| Method and path | Access | Result |
-|---|---|---|
-| GET /health | Public | 200 ok |
-| POST /api/v1/metrics | Bearer | Send snapshot JSON with application/json, 16 KiB maximum. Success returns 204 |
-| GET /api/v1/devices | Bearer | Array of devices |
-| GET /api/v1/devices/{id} | Bearer | Device by UUID or 404 |
-| GET /api/v1/devices/{id}/history | Owner | Up to 360 numeric points |
-
-The TLS listener exposes GET /health, POST /api/v1/pair, POST /api/v1/metrics
-and HEAD /api/v1/identity/{id} for a credential check without device data.
-A credential is valid only for its own UUID. The hub rejects non-increasing LAN
-sample timestamps within a session. Limits per minute are 180 LAN requests per
-source IP, 20 pairing attempts across the hub and 600 owner API requests.
-Pairing codes and rate limits live in memory.
+- Linux agents collect telemetry in bounded worker groups. They send a
+  fresh sample every three seconds by default and back off with jitter
+  during network failure. The agent reports collector timeouts separately
+  from absent hardware.
+- The Rust hub owns authentication, the device inventory, aggregation and
+  ephemeral clipboard delivery. Axum and Tokio serve the loopback owner
+  listener and the optionally enabled LAN HTTPS listener. One SQLite worker
+  batches history and observed inventory changes. Owner names and inventory
+  removal are acknowledged after a durable database write.
+- The SQLite migration is additive. Credential hashes still live in the
+  existing private files so Phase 7 can read the same authorizations on
+  rollback. SQLite inventory state is reconciled against the authoritative
+  enrollments at boot. Live snapshots and pending clipboard transfers are
+  process-local. History and last-observation metadata survive a clean
+  restart.
+- Optional discovery advertises the bound private HTTPS endpoint with
+  DNS-SD. Backing addresses remain subject to the enrollment's CA and
+  hostname validation. The owner controls the bind address and can
+  reissue a server certificate under the same CA when the address changes.
+- Clients use the same [v1 API](PROTOCOL.md). The optional Android client
+  keeps its existing paths. New viewers can use the client-neutral
+  `/viewer/v1` routes. Realtime consumers start with an SSE snapshot and
+  process bounded updates. Polling remains available for older clients.
 
 ## Verify
 
@@ -394,6 +394,23 @@ bash tests/upgrade.sh "$old/target/release"
 To test the Core 2.0 upgrade, use commit `c76f3a6` instead and run
 `bash tests/upgrade.sh "$old/target/release" core` with that build.
 
+### Core 3.0 release checks
+
+```bash
+bash tests/clipboard.sh
+LOCALHUB_TEST_MOBILE=1 bash tests/viewer.sh
+bash tests/viewer-qr.sh YOUR_PRIVATE_IPV4
+bash tests/discovery.sh YOUR_PRIVATE_IPV4
+python3 tests/core3.py /path/to/phase7/localhub-hub
+python3 tests/load.py target/release/localhub-hub
+```
+
+The Core 3.0 harness runs a Phase 7 hub, migrates the same state, rolls
+back, and starts Core 3.0 again. It checks persistent metadata, concurrent
+heartbeats, authorization, event scopes, failed SQLite writes, and
+history retention after forget. The mobile transport harness exercises
+the existing Android API against the new hub without altering the app.
+
 ### Measured release profile
 
 One Linux laptop, one hub and one paired agent over loopback TLS. Both runs
@@ -444,3 +461,65 @@ Phase 4 recorded 61 observations, 11 one-minute buckets, 3 five-minute
 buckets and zero history drops. These are single runs on one laptop.
 See the [release verification notes](DEPLOYMENT.md#release-verification-scope)
 for the systemd and security checks and their limitations.
+
+### Core 3.0 sustained load comparison
+
+The comparison uses the release binaries from Phase 4 (`a5d3dfd`) and
+Core 3.0 on one AMD Ryzen 5 7430U host with Linux 7.4.0, SQLite 3.55.0
+and Btrfs. Each load point ran for about 75 seconds after warmup, with a
+three-second heartbeat and a ten-second SQLite batch interval. The hub
+received one owner device-list request per second. The fixture pre-seeds
+random test enrollments and gives each **simulated** agent its own loopback
+source address and persistent, CA-verified HTTPS connection. The fixture
+measures hub processing and storage with synthetic readings. The agent
+collector, an SSE subscriber and a physical LAN are outside the load
+measurement.
+
+CPU is a share of one logical CPU measured from process ticks. RSS is
+the largest sample, taken once a second. TCP byte counters cover the
+simulated agents' TLS connections from the client socket's perspective.
+SQLite growth compares the file and any sidecars after warmup and at the
+end of the same window. The request latency values include loopback TLS
+I/O from the client. These single-run measurements can vary with system
+load and SQLite bucket boundaries.
+
+To repeat the comparison with the default load durations, build the
+Phase 4 release hub in a separate checkout and run the same driver for
+both binaries.
+
+```bash
+old=$(mktemp -d)
+git archive a5d3dfd Cargo.toml Cargo.lock crates | tar -x -C "$old"
+cargo build --release --locked --manifest-path "$old/Cargo.toml"
+python3 tests/load.py "$old/target/release/localhub-hub"
+python3 tests/load.py target/release/localhub-hub
+python3 tests/load.py "$old/target/release/localhub-hub" --counts 0 --seconds 30
+python3 tests/load.py target/release/localhub-hub --counts 0 --seconds 30
+```
+
+| Simulated agents | Phase 4 RSS KiB | Core 3.0 RSS KiB | Phase 4 CPU | Core 3.0 CPU | Phase 4 POST p95 ms | Core 3.0 POST p95 ms | Phase 4 owner GET p95 ms | Core 3.0 owner GET p95 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 9,212 | 10,712 | 0.053% | 0.053% | 1.031 | 1.481 | 0.965 | 1.490 |
+| 5 | 9,080 | 10,736 | 0.093% | 0.093% | 1.051 | 1.106 | 0.966 | 1.073 |
+| 10 | 9,396 | 10,828 | 0.146% | 0.146% | 1.083 | 1.028 | 0.953 | 0.898 |
+| 25 | 10,140 | 11,364 | 0.293% | 0.346% | 1.639 | 1.064 | 1.318 | 1.025 |
+
+| Simulated agents | Phase 4 TLS bytes sent / received | Core 3.0 TLS bytes sent / received | Phase 4 SQLite growth / final KiB | Core 3.0 SQLite growth / final KiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 15,525 / 2,150 | 15,525 / 2,150 | 0 / 12 | 0 / 16 |
+| 5 | 77,625 / 10,750 | 77,625 / 10,750 | 0 / 12 | 0 / 16 |
+| 10 | 155,250 / 21,500 | 155,250 / 21,500 | 8 / 20 | 8 / 24 |
+| 25 | 388,746 / 53,836 | 388,746 / 53,836 | 28 / 40 | 24 / 40 |
+
+| Idle hub over 30.02 s | Peak RSS KiB | Observed CPU | SQLite file KiB |
+| --- | ---: | ---: | ---: |
+| Phase 4 | 8,872 | 0.000% | 12 |
+| Core 3.0 | 9,804 | 0.000% | 16 |
+
+Core 3.0 used 932 KiB more idle RSS. Neither idle run accumulated a CPU
+tick during the measured window. At 25 simulated agents, Core 3.0 used
+1,224 KiB more peak RSS and 0.053 percentage points more hub CPU. The final
+SQLite size and measured TLS traffic at that load were equal. POST p95 was
+1.064 ms in the Core 3.0 run and 1.639 ms in the Phase 4 run. The one-agent
+Core 3.0 run had higher tail latency than Phase 4. Treat these as observed
+runs rather than latency guarantees.

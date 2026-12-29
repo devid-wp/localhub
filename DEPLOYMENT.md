@@ -144,6 +144,19 @@ localhub hub history "$id" 60
   `localhub agent health` fails with 401 even after a hub restart. To
   restore service, stop the agent, pair with a fresh code and start it.
 
+- [ ] Rename the agent with `localhub hub rename "$id" "Desktop"`.
+  Restart only the hub and inspect the retained name and last receipt.
+  Confirm that an offline device stays disconnected until authenticated
+  telemetry resumes.
+- [ ] With discovery enabled, move the hub to a different private address.
+  Reconfigure the bind and reissue the leaf certificate under the existing
+  CA, then check the agent with its saved .local origin. Confirm there is
+  one device UUID and live timestamps resume. Repeat with discovery
+  disabled to check the manual path.
+- [ ] Open an existing Android installation against Core 3.0. Confirm the
+  dashboard, history and opt-in clipboard behavior with its saved
+  credential. Test a fresh QR only on a test enrollment.
+
 These are manual checks. Automated tests run on one machine.
 
 ## Administration and recovery
@@ -187,6 +200,25 @@ accumulating offline samples. The hub retries failed SQLite batches with
 [bounded buffering](PROTOCOL.md). Check free space and hub health after
 an outage. Abrupt loss of power can lose the latest unflushed batch.
 
+### Optional LAN discovery
+
+Discovery is off by default. To advertise a private HTTPS listener, use
+a stable `LOCALHUB_LAN_HOST` such as `workshop-hub.local` in its
+certificate and set `LOCALHUB_DISCOVERY=1` in hub.conf. Reissue the server
+certificate under the same CA if adding the hostname to an existing hub.
+The hub announces only the bound private IPv4 endpoint and DNS-SD
+protocol version. Keep the LAN port restricted to the trusted network.
+
+On an agent, use `localhub agent discover` to list unverified candidates.
+Enroll with the existing out-of-band CA check and one-time code. Set
+`LOCALHUB_DISCOVERY=1` in agent.conf and use `localhub agent relocate`
+to save the stable `https://workshop-hub.local:8788` origin if this
+agent was enrolled with an IP literal. The agent tries the enrolled
+hostname, then matches DNS-SD candidates to that hostname and rechecks
+the original CA, TLS name and device credential. A verified port or
+address change can recover without replacing the saved credential.
+Manual IP configuration and existing QR pairing remain available.
+
 ### Change the laptop IP
 
 For a permanent change, stop the hub, edit the LAN address in hub.conf,
@@ -204,7 +236,8 @@ localhub hub health
 
 Compare the new server fingerprint on the desktop using the verification
 commands above with the new IP. An enrolled hostname still in the SAN can
-reconnect via updated local DNS. If the URL changes, run the following on
+reconnect via updated local DNS or opt-in discovery. If the agent uses
+a fixed IP origin, run the following on
 the desktop. A failed TLS or credential check leaves the enrollment unchanged.
 
 ```bash
@@ -275,3 +308,19 @@ The Phase 4 review addressed the following issues.
   197 dependencies returned zero vulnerabilities and zero warnings against
   RustSec revision a55cc7fefab101e5223852f9110e3f61692a139b. This scan does
   not cover system packages. Check the SQLite version on each hub machine.
+
+Core 3.0 was exercised with real release hub and agent processes and the same
+isolated user-service deployment test. A Phase 7 hub prepared the migration
+fixture. The Core 3.0 hub migrated it, the Phase 7 hub reopened it, and
+Core 3.0 reopened it again. The suite checked durable naming, unchanged
+credential bytes, history after forgetting, overlapping heartbeat replay,
+SQLite write failure, SSE role isolation and the subscriber limit. The
+discovery test used a private IPv4 interface and verified a hub restart
+with a new LAN port. The existing viewer, QR and clipboard clients were
+exercised through their original API paths on Linux. Physical phone and
+two-host address-change checks remain on the acceptance checklist.
+
+The Core 3.0 native lockfile passed cargo-audit 0.23.0 against the updated
+RustSec database. The scan covered 208 Cargo dependencies. See
+[benchmarks](README.md#core-30-sustained-load-comparison) for the build
+comparison and test conditions.

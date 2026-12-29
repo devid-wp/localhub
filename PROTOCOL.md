@@ -1,4 +1,4 @@
-# LocalHub v1 telemetry and history
+# LocalHub v1 API
 
 ## Transport and authorization
 
@@ -21,7 +21,7 @@ out of URLs, command arguments and debug logs.
 The identity check returns 204 for a valid credential and 401 otherwise.
 It neither updates last seen nor returns a snapshot. The local agent's
 `relocate` command uses this check with the saved CA and device credential
-before replacing the origin. No additional administration routes are needed. Pairing accepts a JSON
+before replacing the origin. On success it includes `x-localhub-server-time-ms`. Pairing accepts a JSON
 object with `device_id` and `code`, and returns the scoped token once. Use
 the interactive agent command to perform this exchange.
 
@@ -31,9 +31,16 @@ Use `Content-Type: application/json`. The body limit is 16 KiB. Set
 `x-localhub-interval` to the integer sampling interval in seconds (1–86400,
 default 3). Successful submission returns 204. The hub rejects invalid
 intervals (400), authentication failures (401), owner writes to an enrolled
-identity (403), repeated or older timestamps from a LAN device within a
-session (409), oversized bodies (413), invalid fields or samples more than
+identity (403), repeated or older timestamps while a LAN device is healthy or has a recent persisted heartbeat (409), oversized bodies (413), invalid fields or samples more than
 60 seconds from the hub clock (422), and rate-limited requests (429).
+
+Agents may also send one `x-localhub-collector` header. Its value is a
+comma-separated list of `group:failure` observations. Groups are
+`base`, `rates`, `mounts`, `temperatures`, `batteries`, `graphics`
+and `nvidia`. Failures are `busy`, `timeout` and `failed`. Duplicate
+groups, unsupported values and headers over 160 bytes return 400 for a
+new submission. The owner inventory shows these observations. A hardware
+reading can be absent without any collector failure.
 
 Send a JSON object with `version: 1`, a non-nil `device_id` UUID, and
 `sampled_at_ms` in Unix milliseconds. The original fields remain available.
@@ -107,6 +114,65 @@ remaining snapshot is historical. On restart only enrolled devices reappear
 in the device list. They begin offline with null last-seen and snapshot fields.
 Numeric history is queried separately by UUID, including for offline devices.
 
+## Persistent inventory
+
+| Listener | Method and path | Result |
+| --- | --- | --- |
+| Loopback, owner | `GET /api/v1/registry` | Inventory with retained revoked entries |
+| Loopback, owner | `GET /api/v1/registry/{id}` | One inventory record or 404 |
+| Loopback, owner | `POST /api/v1/registry/{id}` | Rename using `{"name":"Workshop"}` |
+| Loopback, owner | `DELETE /api/v1/registry/{id}` | Forget offline, unenrolled metadata |
+| LAN HTTPS, viewer | `GET /viewer/v1/registry` | Visible devices with public metadata |
+
+A record includes a display name, observed hostname, last receipt time,
+observed capability flags and lifecycle state. Owner records also include
+the enrollment kind, authorization status, collector failures, stale
+sample indicator and an estimated clock delta. The delta is the client's
+sample timestamp minus the hub's receipt timestamp, so it includes transit
+and collection delay. `healthy` requires a fresh heartbeat within the
+advertised timeout. `stale` covers the following 60 seconds.
+`disconnected` covers a longer outage and devices that have yet to
+send a heartbeat in this hub process. `revoked` is visible to owners.
+Legacy polling keeps its original fields and nulls until a new sample.
+
+Rename and forget return 204 after committing to SQLite, or 503 if storage
+cannot accept the change. Forget returns 409 while an enrollment exists
+or the local device is healthy. Revoke the enrollment explicitly to
+invalidate credentials and its clipboard capability. Forgetting or
+revoking preserves numeric history. The inventory bounds retired
+records separately from active devices. An abrupt stop can lose the
+unflushed observations in the current batch.
+
+## Server-sent events
+
+Use authenticated `GET /api/v1/events` on owner loopback or
+`GET /viewer/v1/events` over LAN HTTPS with a viewer credential.
+`/mobile/v1/events` uses the same viewer handler. Use an HTTP stream
+client that can set an Authorization header. Browser clients can read
+the stream with authenticated `fetch`. The server accepts credentials
+through the bearer header.
+
+Each connection starts with a `snapshot` containing `devices` and
+`storage_ready`. Subsequent JSON frames use these event names.
+
+| Event | Meaning |
+| --- | --- |
+| `telemetry` | Compact current metrics for a device, suitable for refreshing its live view |
+| `device` | Lifecycle or display-name update, including `state: "removed"` for a device that leaves the view |
+| `capabilities` | Observed telemetry capabilities changed |
+| `hub` | SQLite readiness changed |
+| `registry` | Owner-only administrative inventory notification |
+| `resync` | Subscriber fell behind. Reconnect for a fresh snapshot |
+
+The stream keeps at most 128 pending change hints in a shared ring, with
+up to 16 connections per role. Expiry checks run about once a second
+for active subscribers. Reconnect begins with a fresh snapshot. Hints
+may describe a newer observation than the one that triggered the frame.
+Polling device, inventory and history endpoints remains the fallback.
+Viewer streams omit credential material, owner administrative events
+and clipboard content. An open viewer stream ends when its credential
+is revoked. TLS and LAN rate limits also apply to stream connections.
+
 ## GET /api/v1/devices/{id}/history
 
 Run in the owner's shell. This example retrieves up to 60 one-minute buckets.
@@ -158,7 +224,7 @@ submissions continue. The authenticated hub doctor reports this counter
 since startup. Historical rows persist through revocation until retention
 expires. See [storage settings](README.md#storage-and-sampling).
 
-## Mobile viewer access
+## Viewer access
 
 The LAN HTTPS listener exposes a separate read-only viewer API. The
 existing agent enrollment and upload paths and loopback owner API retain
@@ -170,11 +236,13 @@ their original scope.
 | Loopback | `POST /admin/viewer-qr` | Owner bearer token |
 | Loopback | `GET /admin/viewers` | Owner bearer token |
 | Loopback | `DELETE /admin/viewers/{id}` | Owner bearer token |
-| LAN HTTPS | `POST /mobile/v1/pair` | Single-use viewer code |
-| LAN HTTPS | `HEAD /mobile/v1/session` | Viewer bearer token |
-| LAN HTTPS | `GET /mobile/v1/devices` | Viewer bearer token |
-| LAN HTTPS | `GET /mobile/v1/devices/{id}` | Viewer bearer token |
-| LAN HTTPS | `GET /mobile/v1/devices/{id}/history` | Viewer bearer token |
+| LAN HTTPS | `POST /viewer/v1/pair` | Single-use viewer code |
+| LAN HTTPS | `HEAD /viewer/v1/session` | Viewer bearer token |
+| LAN HTTPS | `GET /viewer/v1/devices` | Viewer bearer token |
+| LAN HTTPS | `GET /viewer/v1/devices/{id}` | Viewer bearer token |
+| LAN HTTPS | `GET /viewer/v1/devices/{id}/history` | Viewer bearer token |
+
+The `/mobile/v1` prefix remains an alias for existing Android clients.
 
 Viewer codes begin with `lhvc_`, expire five minutes after issue, and are
 stored in memory until consumed or expired. Pairing accepts a JSON body
