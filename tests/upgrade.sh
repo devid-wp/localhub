@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Usage: bash tests/upgrade.sh /path/to/phase2/target/release
+# Usage: bash tests/upgrade.sh /path/to/phase2/target/release [core]
 set -euo pipefail
 umask 077
 old=${1:?Pass the Phase 2 release directory}
 new=target/release
+advanced=false
+if [[ ${2:-} == core ]]; then advanced=true; fi
 tmp=$(mktemp -d)
 cleanup() {
     if [[ -n ${agent:-} ]]; then kill "$agent" || true; fi
@@ -53,9 +55,11 @@ ca=$XDG_STATE_HOME/localhub/hub/ca.der
     "$old/localhub-hub" code
 } | "$old/localhub-agent" pair
 id=$(cat "$XDG_STATE_HOME/localhub/device-id")
-check "$new" false
+check "$new" "$advanced"
 hub_stop
 hub_start "$new"
-check "$old" false
+check "$old" "$advanced"
+hub_stop
+hub_start "$new"
 check "$new" true
 echo 'Both TLS upgrade orders passed with the original enrollment'

@@ -4,6 +4,34 @@ Linux telemetry over loopback HTTP with optional private LAN HTTPS. Requires a c
 with Cargo, a C compiler for ring, a native linker, pkg-config and SQLite 3
 development files. Check SQLite discovery with `pkg-config --modversion sqlite3`. Runs as your user. No cloud service is involved.
 
+## Native installation and background services
+
+See [Native deployment](DEPLOYMENT.md) for the CachyOS laptop hub, Arch
+desktop agent, out-of-band fingerprint checks, NVIDIA P106-100 verification,
+recovery and the physical acceptance checklist. On a fresh single machine
+use the following commands as your regular user. Choose one explicit role
+(`hub`, `agent` or `both`). The example starts both services on loopback.
+
+```bash
+./install.sh install --role both --dry-run
+./install.sh install --role both
+export PATH="$HOME/.local/bin:$PATH"
+localhub hub health
+localhub agent health
+localhub hub devices
+./install.sh status --role both
+```
+
+The installer uses a locked release build, ~/.local/bin and systemd user units
+under ~/.config/systemd/user. It enables login startup. The optional
+`--linger` affects the entire user account, including other user services.
+LAN remains off unless configured. Use `./install.sh update --role both`
+after reviewing changes. `./install.sh uninstall --role both` removes managed
+software and retains configuration, credentials and history. For an unpaired
+desktop, first install the agent with `--no-start` and follow the pairing
+instructions. The direct binary commands below remain available for manual
+operation. Avoid running a second copy alongside an installed service.
+
 ## Build and run on one computer
 
 From the repository root in Bash, generate a private token once. Skip generation
@@ -131,9 +159,11 @@ printed on the desktop with the laptop's file hash in person or over an
 independently authenticated channel. Keep identity.json (both private keys),
 devices.json and the owner token on the desktop. Private files use mode 600
 and the hub state directory uses 700. The five-year identity includes the IP
-and optional hostname as SANs. Changes to these names require manual rotation.
-For rotation, stop the hub, securely archive the entire hub state directory
-outside the checkout, start with fresh state and repeat verification and enrollment.
+and optional hostname as SANs. For an address change use the
+[certificate reissue and agent relocation procedure](DEPLOYMENT.md#change-the-laptop-ip).
+The equivalent manual commands are `target/release/localhub-hub reissue`
+and `target/release/localhub-agent relocate`. For a compromised CA, replace
+the entire identity and repeat trusted enrollment.
 
 ### Laptop (agent)
 
@@ -265,7 +295,15 @@ cargo build --release
 bash tests/live.sh
 bash tests/lan.sh
 bash tests/core.sh
+bash tests/reliability.sh
 ```
+
+Run `bash tests/deploy.sh` in a logged-in systemd session with dependencies
+cached. It creates a disposable home, remaps unit names and enables only
+temporary runtime units. It deliberately crashes these test services,
+interrupts an installer copy, checks automatic recovery and removes its units.
+It leaves account linger unchanged. Run `cargo audit` with cargo-audit
+installed separately to check Cargo.lock against current RustSec advisories.
 
 The Core suite uses the sqlite3 CLI and jq. It exercises both v1 formats,
 bounded queries, abrupt termination, database outage and recovery in a
@@ -295,6 +333,9 @@ cargo build --locked --release --manifest-path "$old/Cargo.toml"
 bash tests/upgrade.sh "$old/target/release"
 ```
 
+To test the Core 2.0 upgrade, use commit `c76f3a6` instead and run
+`bash tests/upgrade.sh "$old/target/release" core` with that build.
+
 ### Measured release profile
 
 One Linux laptop, one hub and one paired agent over loopback TLS. Both runs
@@ -323,3 +364,25 @@ accounting, which varies with the filesystem. The Core run ended with a
 12,288-byte database, 11 fine buckets, 3 coarse buckets and zero reported
 drops. These runs used real local sensors and simulated the network peer.
 They do not measure Wi-Fi overhead or two physical computers.
+
+### Phase 4 comparison
+
+The Phase 4 profile repeated the Core 2.0 workload with the same
+`tests/profile.sh` script on Btrfs. It measures the two release processes
+directly, excluding the user manager, journal and installation activity.
+
+| Measurement | Core 2.0 | Phase 4 |
+|---|---:|---:|
+| Seconds | 602.27 | 601.88 |
+| Combined RSS mean / sampled peak, MiB | 15.51 / 15.52 | 15.65 / 15.68 |
+| Hub CPU, % of one core | 0.0183 | 0.0150 |
+| Agent CPU, % of one core | 0.2806 | 0.2658 |
+| Hub storage writes, bytes | 2,113,536 | 1,966,080 |
+| Agent storage writes, bytes | 0 | 0 |
+| Agent TLS TCP bytes sent / received | 617,341 / 17,286 | 609,287 / 17,200 |
+| Bidirectional bytes/s | 1,053.7 | 1,040.9 |
+
+Phase 4 recorded 61 observations, 11 one-minute buckets, 3 five-minute
+buckets and zero history drops. These are single runs on one laptop.
+See the [release verification notes](DEPLOYMENT.md#release-verification-scope)
+for the systemd and security checks and their limitations.

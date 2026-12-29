@@ -19,7 +19,9 @@ out of URLs, command arguments and debug logs.
 | POST /admin/code, GET /admin/devices, DELETE /admin/devices/{id}, GET /admin/history | Owner | Absent |
 
 The identity check returns 204 for a valid credential and 401 otherwise.
-It neither updates last seen nor returns a snapshot. Pairing accepts a JSON
+It neither updates last seen nor returns a snapshot. The local agent's
+`relocate` command uses this check with the saved CA and device credential
+before replacing the origin. No additional administration routes are needed. Pairing accepts a JSON
 object with `device_id` and `code`, and returns the scoped token once. Use
 the interactive agent command to perform this exchange.
 
@@ -99,7 +101,7 @@ Kernel references cover [disk counters](https://docs.kernel.org/block/stat.html)
 ## Device state
 
 A device view contains `device_id`, `last_seen_ms`, `online` and `snapshot`.
-Last seen is receipt time at the hub. Expiry uses monotonic time with a timeout
+Last seen is receipt time at the hub. Expiry uses Linux CLOCK_BOOTTIME, which includes suspend time, with a timeout
 of `interval + clamp(2 * interval + 1, 7, 60)` seconds. When offline, any
 remaining snapshot is historical. On restart only enrolled devices reappear
 in the device list. They begin offline with null last-seen and snapshot fields.
