@@ -120,20 +120,30 @@ impl Viewers {
         Ok(token)
     }
 
-    pub fn authorized(&self, headers: &HeaderMap) -> bool {
-        let Some(token) = bearer(headers).filter(|t| t.len() == 101) else {
-            return false;
-        };
-        let Some(id) = token
+    pub fn token_id(&self, token: &[u8]) -> Option<Uuid> {
+        if token.len() != 101 {
+            return None;
+        }
+        let rest = token
             .strip_prefix(b"lhv_")
-            .filter(|rest| rest[32] == b'_')
-            .and_then(|rest| Uuid::try_parse_ascii(&rest[..32]).ok())
-        else {
-            return false;
-        };
-        self.viewers
-            .get(&id)
-            .is_some_and(|v| bool::from(v.hash.as_bytes().ct_eq(fingerprint(token).as_bytes())))
+            .filter(|rest| rest[32] == b'_')?;
+        let id = Uuid::try_parse_ascii(&rest[..32]).ok()?;
+        let expected = self.credential_hash(id)?;
+        bool::from(expected.as_bytes().ct_eq(fingerprint(token).as_bytes())).then_some(id)
+    }
+
+    pub fn authorized(&self, headers: &HeaderMap) -> bool {
+        bearer(headers)
+            .and_then(|token| self.token_id(token))
+            .is_some()
+    }
+
+    pub fn credential_hash(&self, id: Uuid) -> Option<&str> {
+        self.viewers.get(&id).map(|viewer| viewer.hash.as_str())
+    }
+
+    pub fn label(&self, id: Uuid) -> Option<&str> {
+        self.viewers.get(&id).map(|viewer| viewer.label.as_str())
     }
 }
 
@@ -325,6 +335,10 @@ pub async fn revoke(
     let mut next = db.viewers.viewers.clone();
     next.remove(&id).ok_or(StatusCode::NOT_FOUND)?;
     db.viewers.save(next)?;
+    db.clipboard.remove_peer(localhub_core::clipboard::Peer {
+        kind: localhub_core::clipboard::Kind::Viewer,
+        id,
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 

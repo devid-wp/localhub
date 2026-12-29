@@ -135,6 +135,10 @@ pub async fn revoke(
     next.remove(&id).ok_or(StatusCode::NOT_FOUND)?;
     db.registry.save(next)?;
     db.entries.remove(&id);
+    db.clipboard.remove_peer(localhub_core::clipboard::Peer {
+        kind: localhub_core::clipboard::Kind::Agent,
+        id,
+    });
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(serde::Deserialize)]

@@ -1,4 +1,5 @@
 mod cli;
+mod clipboard;
 mod history;
 mod registry;
 mod tls;
@@ -46,6 +47,7 @@ struct Database {
     entries: BTreeMap<Uuid, Entry>,
     registry: registry::Registry,
     viewers: viewers::Viewers,
+    clipboard: clipboard::Clipboard,
 }
 impl Database {
     fn ids(&self) -> std::collections::BTreeSet<Uuid> {
@@ -199,6 +201,11 @@ fn app(token: String, db: Store) -> Router {
         .route("/api/v1/devices/{id}", get(device))
         .route("/api/v1/devices/{id}/history", get(history::query))
         .route("/admin/history", get(history::status))
+        .route("/admin/clipboard", get(clipboard::grants))
+        .route(
+            "/admin/clipboard/{kind}/{id}",
+            post(clipboard::grant).delete(clipboard::revoke),
+        )
         .route("/admin/code", post(registry::issue))
         .route("/admin/viewer-code", post(viewers::issue))
         .route("/admin/viewer-qr", post(viewers::issue_qr))
@@ -249,6 +256,13 @@ async fn main() -> Result<(), Error> {
     history::History::validate_config()?;
     let registry = registry::Registry::load(dir.join("devices.json"))?;
     let viewers = viewers::Viewers::load(dir.join("viewers.json"))?;
+    let clipboard =
+        clipboard::Clipboard::load(dir.join("clipboard.json"), |peer| match peer.kind {
+            localhub_core::clipboard::Kind::Agent => registry.tokens.get(&peer.id).cloned(),
+            localhub_core::clipboard::Kind::Viewer => {
+                viewers.credential_hash(peer.id).map(str::to_owned)
+            }
+        })?;
     let transport = if let Some(bind) = lan {
         Some((bind, tls::configure(&dir, bind, mode).await?))
     } else {
@@ -269,6 +283,7 @@ async fn main() -> Result<(), Error> {
         entries: BTreeMap::new(),
         registry,
         viewers,
+        clipboard,
     }));
     let router = app(owner, db.clone());
     eprintln!("Listening on {}", listener.local_addr()?);
@@ -279,6 +294,7 @@ async fn main() -> Result<(), Error> {
     };
     let serve = async move {
         if let Some((addr, config)) = transport {
+            tokio::spawn(clipboard::cleanup(db.clone()));
             let lan = Router::new()
                 .route("/health", get(|| async { "ok" }))
                 .route("/api/v1/metrics", post(remote))
@@ -290,6 +306,7 @@ async fn main() -> Result<(), Error> {
                 .route("/mobile/v1/pair", post(viewers::pair))
                 .route("/mobile/v1/session", axum::routing::head(viewers::session))
                 .layer(DefaultBodyLimit::max(16384))
+                .merge(clipboard::routes())
                 .layer(middleware::from_fn_with_state(db.clone(), limit_lan))
                 .with_state(db);
             let server = async move {

@@ -170,8 +170,22 @@ pub async fn admin(args: &[String]) -> Result<(), Error> {
     let base = format!("http://{}", localhub_core::address()?);
     let api = format!("{base}/api/v1/devices");
     let client = client().build()?;
-    const USAGE: &str = "usage: localhub-hub [doctor|status|metrics UUID|history UUID [STEP]|code|list|revoke UUID|viewer-code|viewer-qr|viewer-list|viewer-revoke UUID]";
+    const USAGE: &str = "usage: localhub-hub [doctor|status|metrics UUID|history UUID [STEP]|code|list|revoke UUID|viewer-code|viewer-qr|viewer-list|viewer-revoke UUID|clipboard-list|clipboard-grant KIND UUID|clipboard-revoke KIND UUID]";
     let request = match args {
+        [cmd] if cmd == "clipboard-list" => client.get(format!("{base}/admin/clipboard")),
+        [cmd, kind, id] if matches!(cmd.as_str(), "clipboard-grant" | "clipboard-revoke") => {
+            let kind: localhub_core::clipboard::Kind = kind.parse()?;
+            let url = format!(
+                "{base}/admin/clipboard/{}/{}",
+                kind.as_str(),
+                id.parse::<Uuid>()?
+            );
+            if cmd == "clipboard-grant" {
+                client.post(url)
+            } else {
+                client.delete(url)
+            }
+        }
         [cmd] if cmd == "viewer-qr" => client.post(format!("{base}/admin/viewer-qr")),
         [cmd] if cmd == "viewer-code" => client.post(format!("{base}/admin/viewer-code")),
         [cmd] if cmd == "viewer-list" => client.get(format!("{base}/admin/viewers")),
@@ -204,6 +218,19 @@ pub async fn admin(args: &[String]) -> Result<(), Error> {
         "list" | "status" => {
             for record in response.json::<Vec<Value>>().await? {
                 status(&record)?
+            }
+        }
+        "clipboard-list" => {
+            for item in response
+                .json::<Vec<localhub_core::clipboard::Recipient>>()
+                .await?
+            {
+                println!(
+                    "{}  {}  {}",
+                    item.peer.kind.as_str(),
+                    item.peer.id,
+                    item.label
+                );
             }
         }
         "viewer-list" => {
