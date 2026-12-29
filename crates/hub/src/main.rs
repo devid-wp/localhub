@@ -1,3 +1,4 @@
+mod registry;
 mod tls;
 use axum::{
     Json, Router,
@@ -25,20 +26,49 @@ struct Entry {
 }
 #[derive(serde::Serialize)]
 struct Device {
-    snapshot: Snapshot,
-    last_seen_ms: u64,
+    device_id: Uuid,
+    snapshot: Option<Snapshot>,
+    last_seen_ms: Option<u64>,
     online: bool,
 }
 impl Entry {
     fn view(&self, now: Instant) -> Device {
         Device {
-            snapshot: self.snapshot.clone(),
-            last_seen_ms: self.last_seen_ms,
+            device_id: self.snapshot.device_id,
+            snapshot: Some(self.snapshot.clone()),
+            last_seen_ms: Some(self.last_seen_ms),
             online: now.duration_since(self.received) < self.timeout,
         }
     }
 }
-type Store = Arc<RwLock<BTreeMap<Uuid, Entry>>>;
+struct Database {
+    entries: BTreeMap<Uuid, Entry>,
+    registry: registry::Registry,
+}
+impl Database {
+    fn ids(&self) -> std::collections::BTreeSet<Uuid> {
+        self.entries
+            .keys()
+            .chain(self.registry.tokens.keys())
+            .copied()
+            .collect()
+    }
+    fn len(&self) -> usize {
+        self.ids().len()
+    }
+    fn view(&self, id: Uuid, now: Instant) -> Device {
+        self.entries
+            .get(&id)
+            .map(|e| e.view(now))
+            .unwrap_or(Device {
+                device_id: id,
+                snapshot: None,
+                last_seen_ms: None,
+                online: false,
+            })
+    }
+}
+type Store = Arc<RwLock<Database>>;
 async fn submit(
     State(db): State<Store>,
     headers: HeaderMap,
@@ -51,10 +81,13 @@ async fn submit(
         return StatusCode::UNPROCESSABLE_ENTITY;
     }
     let mut db = db.write().await;
-    if db.len() >= 256 && !db.contains_key(&snapshot.device_id) {
+    if db.registry.tokens.contains_key(&snapshot.device_id) {
+        return StatusCode::FORBIDDEN;
+    }
+    if db.len() >= 256 && !db.entries.contains_key(&snapshot.device_id) {
         return StatusCode::INSUFFICIENT_STORAGE;
     }
-    db.insert(
+    db.entries.insert(
         snapshot.device_id,
         Entry {
             snapshot,
@@ -68,20 +101,23 @@ async fn submit(
 async fn devices(State(db): State<Store>) -> Json<Vec<Device>> {
     let db = db.read().await;
     let now = Instant::now();
-    Json(db.values().map(|e| e.view(now)).collect())
+    Json(db.ids().into_iter().map(|id| db.view(id, now)).collect())
 }
 async fn device(State(db): State<Store>, Path(id): Path<Uuid>) -> Result<Json<Device>, StatusCode> {
-    db.read()
-        .await
-        .get(&id)
-        .map(|e| Json(e.view(Instant::now())))
+    let db = db.read().await;
+    db.ids()
+        .contains(&id)
+        .then(|| Json(db.view(id, Instant::now())))
         .ok_or(StatusCode::NOT_FOUND)
 }
 async fn authorize(
-    State(token): State<Arc<String>>,
+    State((token, db)): State<(Arc<String>, Store)>,
     req: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    if !db.write().await.registry.owner.allow(600) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
     let mut headers = req.headers().get_all(AUTHORIZATION).iter();
     let supplied = headers
         .next()
@@ -92,29 +128,53 @@ async fn authorize(
     }
     Ok(next.run(req).await)
 }
-fn app(token: String) -> Router {
+fn app(token: String, db: Store) -> Router {
     Router::new()
         .route("/api/v1/metrics", post(submit))
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/devices/{id}", get(device))
+        .route("/admin/code", post(registry::issue))
+        .route("/admin/devices", get(registry::list))
+        .route(
+            "/admin/devices/{id}",
+            axum::routing::delete(registry::revoke),
+        )
         .layer(DefaultBodyLimit::max(16384))
-        .route_layer(middleware::from_fn_with_state(Arc::new(token), authorize))
+        .route_layer(middleware::from_fn_with_state(
+            (Arc::new(token), db.clone()),
+            authorize,
+        ))
         .route("/health", get(|| async { "ok" }))
-        .with_state(Store::default())
+        .with_state(db)
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Error> {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|s| s.into_string().map_err(|_| "invalid argument"))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !args.is_empty() {
+        return registry::admin(&args).await;
+    }
     let dir = localhub_core::private_dir("hub")?;
     let lock = std::fs::File::open(&dir)?;
     lock.try_lock().map_err(|_| "hub state already in use")?;
-    let router = app(localhub_core::token()?);
+    let db = Arc::new(RwLock::new(Database {
+        entries: BTreeMap::new(),
+        registry: registry::Registry::load(dir.join("devices.json"))?,
+    }));
+    let router = app(localhub_core::token()?, db.clone());
     let listener = tokio::net::TcpListener::bind(localhub_core::address()?).await?;
     eprintln!("Listening on {}", listener.local_addr()?);
     let local = axum::serve(listener, router);
     if let Some(s) = std::env::var_os("LOCALHUB_LAN_ADDR") {
         let addr = s.to_str().ok_or("invalid LAN address")?.parse()?;
         let config = tls::configure(&dir, addr).await?;
-        let lan = Router::new().route("/health", get(|| async { "ok" }));
+        let lan = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/api/v1/pair", post(registry::pair))
+            .layer(DefaultBodyLimit::max(16384))
+            .with_state(db);
         let server = axum_server::bind_rustls(std::net::SocketAddr::V4(addr), config)
             .serve(lan.into_make_service());
         tokio::select! {r=local=>r?,r=server=>r?}

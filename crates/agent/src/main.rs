@@ -63,14 +63,17 @@ async fn run(id: Uuid) -> Result<(), Error> {
 async fn main() -> Result<(), Error> {
     let mut args = env::args_os().skip(1);
     let cmd = args.next();
-    let Some(cmd @ ("snapshot" | "run")) = cmd
+    let Some(cmd @ ("snapshot" | "run" | "pair")) = cmd
         .as_deref()
         .and_then(|s| s.to_str())
         .filter(|_| args.next().is_none())
     else {
-        return Err("usage: localhub-agent snapshot|run".into());
+        return Err("usage: localhub-agent snapshot|run|pair".into());
     };
     let id = device_id(localhub_core::state_dir()?)?;
+    if cmd == "pair" {
+        return localhub_agent::transport::pair(id).await;
+    }
     if cmd == "snapshot" {
         serde_json::to_writer(std::io::stdout(), &snapshot(id).await)?;
         println!();

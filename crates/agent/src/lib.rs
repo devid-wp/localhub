@@ -1,3 +1,7 @@
+use std::{
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+};
 pub mod transport;
 use localhub_core::{Capacity, Gpu, Snapshot, now_ms};
 use std::{fs, io, path::PathBuf, time::Duration};
@@ -15,7 +19,13 @@ pub fn device_id(dir: PathBuf) -> io::Result<Uuid> {
     if !path.try_exists()? {
         let id = Uuid::new_v4();
         let tmp = dir.join(id.to_string());
-        fs::write(&tmp, id.to_string())?;
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(id.to_string().as_bytes())?;
+        file.sync_all()?;
         let result = fs::hard_link(&tmp, &path);
         fs::remove_file(tmp)?;
         if let Err(e) = result
@@ -24,6 +34,10 @@ pub fn device_id(dir: PathBuf) -> io::Result<Uuid> {
             return Err(e);
         }
     }
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("invalid device-id path"));
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     fs::read_to_string(path)?
         .trim()
         .parse::<Uuid>()
