@@ -1,1 +1,6 @@
 /target
+
+**/localhub/hub/
+**/localhub/agent/
+**/localhub/device-id
+**/localhub/token

@@ -186,7 +186,11 @@ pub async fn admin(args: &[String]) -> Result<(), Error> {
     if args[0] == "list" {
         let records = response.json::<Vec<serde_json::Value>>().await?;
         for record in records {
-            println!("{} online={}", record["device_id"], record["online"])
+            println!(
+                "{} online={}",
+                record["device_id"].as_str().ok_or("invalid device ID")?,
+                record["online"]
+            )
         }
     } else if args[0] == "code" {
         println!("{}", response.text().await?)
