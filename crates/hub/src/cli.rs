@@ -130,8 +130,13 @@ pub async fn admin(args: &[String]) -> Result<(), Error> {
     let base = format!("http://{}", localhub_core::address()?);
     let api = format!("{base}/api/v1/devices");
     let client = client().build()?;
-    const USAGE: &str = "usage: localhub-hub [doctor|status|metrics UUID|history UUID [STEP]|code|list|revoke UUID]";
+    const USAGE: &str = "usage: localhub-hub [doctor|status|metrics UUID|history UUID [STEP]|code|list|revoke UUID|viewer-code|viewer-list|viewer-revoke UUID]";
     let request = match args {
+        [cmd] if cmd == "viewer-code" => client.post(format!("{base}/admin/viewer-code")),
+        [cmd] if cmd == "viewer-list" => client.get(format!("{base}/admin/viewers")),
+        [cmd, id] if cmd == "viewer-revoke" => {
+            client.delete(format!("{base}/admin/viewers/{}", id.parse::<Uuid>()?))
+        }
         [cmd] if cmd == "code" => client.post(format!("{base}/admin/code")),
         [cmd] if cmd == "list" => client.get(format!("{base}/admin/devices")),
         [cmd] if cmd == "doctor" => client.get(format!("{base}/admin/history")),
@@ -160,7 +165,19 @@ pub async fn admin(args: &[String]) -> Result<(), Error> {
                 status(&record)?
             }
         }
-        "code" => println!("{}", response.text().await?),
+        "viewer-list" => {
+            for viewer in response.json::<Vec<Value>>().await? {
+                println!(
+                    "{}  {}  paired at Unix ms {}",
+                    viewer["id"].as_str().ok_or("invalid viewer ID")?,
+                    viewer["label"].as_str().ok_or("invalid viewer label")?,
+                    viewer["paired_at_ms"]
+                        .as_u64()
+                        .ok_or("invalid viewer timestamp")?
+                );
+            }
+        }
+        "code" | "viewer-code" => println!("{}", response.text().await?),
         "doctor" => doctor(&response.json().await?).await?,
         "metrics" => metrics(&response.json().await?)?,
         "history" => history(&response.json::<Vec<Value>>().await?),

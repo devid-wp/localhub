@@ -2,6 +2,7 @@ mod cli;
 mod history;
 mod registry;
 mod tls;
+mod viewers;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -44,6 +45,7 @@ struct Database {
     history: history::History,
     entries: BTreeMap<Uuid, Entry>,
     registry: registry::Registry,
+    viewers: viewers::Viewers,
 }
 impl Database {
     fn ids(&self) -> std::collections::BTreeSet<Uuid> {
@@ -198,6 +200,12 @@ fn app(token: String, db: Store) -> Router {
         .route("/api/v1/devices/{id}/history", get(history::query))
         .route("/admin/history", get(history::status))
         .route("/admin/code", post(registry::issue))
+        .route("/admin/viewer-code", post(viewers::issue))
+        .route("/admin/viewers", get(viewers::list))
+        .route(
+            "/admin/viewers/{id}",
+            axum::routing::delete(viewers::revoke),
+        )
         .route("/admin/devices", get(registry::list))
         .route(
             "/admin/devices/{id}",
@@ -239,6 +247,7 @@ async fn main() -> Result<(), Error> {
     }
     history::History::validate_config()?;
     let registry = registry::Registry::load(dir.join("devices.json"))?;
+    let viewers = viewers::Viewers::load(dir.join("viewers.json"))?;
     let transport = if let Some(bind) = lan {
         Some((bind, tls::configure(&dir, bind, mode).await?))
     } else {
@@ -258,6 +267,7 @@ async fn main() -> Result<(), Error> {
         history: history.clone(),
         entries: BTreeMap::new(),
         registry,
+        viewers,
     }));
     let router = app(owner, db.clone());
     eprintln!("Listening on {}", listener.local_addr()?);
@@ -273,6 +283,8 @@ async fn main() -> Result<(), Error> {
                 .route("/api/v1/metrics", post(remote))
                 .route("/api/v1/identity/{id}", axum::routing::head(identity))
                 .route("/api/v1/pair", post(registry::pair))
+                .route("/mobile/v1/pair", post(viewers::pair))
+                .route("/mobile/v1/session", axum::routing::head(viewers::session))
                 .layer(DefaultBodyLimit::max(16384))
                 .layer(middleware::from_fn_with_state(db.clone(), limit_lan))
                 .with_state(db);

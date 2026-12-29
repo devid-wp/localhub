@@ -45,7 +45,7 @@ impl Budget {
         true
     }
 }
-fn secret() -> String {
+pub(super) fn secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 impl Registry {
