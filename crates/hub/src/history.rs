@@ -475,20 +475,30 @@ pub async fn query(
     Path(id): Path<Uuid>,
     Query(range): Query<Range>,
 ) -> Result<Json<Vec<Point>>, StatusCode> {
-    let h = store.read().await.history.clone();
-    let w = range
-        .window(h.config, now_ms())
-        .ok_or(StatusCode::BAD_REQUEST)?;
-    let (tx, rx) = oneshot::channel();
-    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-    h.tx.try_send(Message::Read(id, w, tx))
-        .map_err(|_| unavailable)?;
-    let points = tokio::time::timeout(Duration::from_secs(2), rx)
-        .await
-        .map_err(|_| unavailable)?
-        .map_err(|_| unavailable)?
-        .map_err(|_| unavailable)?;
-    Ok(Json(points))
+    store.read().await.history.clone().points(id, range).await
+}
+
+impl History {
+    pub(super) async fn points(
+        &self,
+        id: Uuid,
+        range: Range,
+    ) -> Result<Json<Vec<Point>>, StatusCode> {
+        let w = range
+            .window(self.config, now_ms())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let (tx, rx) = oneshot::channel();
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        self.tx
+            .try_send(Message::Read(id, w, tx))
+            .map_err(|_| unavailable)?;
+        let points = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .map_err(|_| unavailable)?
+            .map_err(|_| unavailable)?
+            .map_err(|_| unavailable)?;
+        Ok(Json(points))
+    }
 }
 
 #[cfg(test)]

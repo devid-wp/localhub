@@ -1,10 +1,11 @@
 use super::{
-    Store, bearer,
+    Device, Store, bearer,
+    history::{Point, Range},
     registry::{Budget, secret},
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
@@ -139,6 +140,129 @@ pub async fn session(State(db): State<Store>, headers: HeaderMap) -> StatusCode 
     } else {
         StatusCode::UNAUTHORIZED
     }
+}
+
+#[derive(serde::Serialize)]
+pub struct Overview {
+    device_id: Uuid,
+    last_seen_ms: Option<u64>,
+    online: bool,
+    hostname: Option<String>,
+    cpu_percent: Option<f64>,
+    ram: Option<localhub_core::Capacity>,
+    gpu_percent: Option<u8>,
+    vram_used_bytes: Option<u64>,
+    vram_total_bytes: Option<u64>,
+    temperature_c: Option<f64>,
+    battery_percent: Option<u8>,
+    rx_bps: Option<u64>,
+    tx_bps: Option<u64>,
+}
+
+impl Overview {
+    fn from_snapshot(device_id: Uuid, entry: Option<&super::Entry>, now: Duration) -> Self {
+        let s = entry.map(|e| &e.snapshot);
+        let a = s.and_then(|s| s.advanced.as_ref());
+        let gpu = a.and_then(|a| a.graphics.as_ref()).and_then(|g| g.first());
+        let nvidia = s.and_then(|s| s.nvidia.as_ref()).and_then(|g| g.first());
+        let battery = a.and_then(|a| a.batteries.as_ref()).and_then(|b| b.first());
+        let interfaces = a.and_then(|a| a.interfaces.as_deref()).unwrap_or_default();
+        let total = |rate: fn(&localhub_core::Interface) -> Option<u64>| {
+            interfaces
+                .iter()
+                .filter_map(rate)
+                .reduce(u64::saturating_add)
+        };
+        Self {
+            device_id,
+            last_seen_ms: entry.map(|e| e.last_seen_ms),
+            online: entry.is_some_and(|e| now.saturating_sub(e.received) < e.timeout),
+            hostname: s.and_then(|s| s.hostname.clone()),
+            cpu_percent: s.and_then(|s| s.cpu_percent),
+            ram: s.and_then(|s| s.ram.clone()),
+            gpu_percent: gpu
+                .and_then(|g| g.percent)
+                .or_else(|| nvidia.and_then(|g| g.utilization_percent)),
+            vram_used_bytes: gpu
+                .and_then(|g| g.used_bytes)
+                .or_else(|| nvidia.and_then(|g| g.vram_used_bytes)),
+            vram_total_bytes: gpu
+                .and_then(|g| g.total_bytes)
+                .or_else(|| nvidia.and_then(|g| g.vram_total_bytes)),
+            temperature_c: a
+                .and_then(|a| a.temperatures.as_ref())
+                .into_iter()
+                .flatten()
+                .map(|sensor| sensor.celsius)
+                .chain(gpu.and_then(|g| g.celsius))
+                .chain(nvidia.and_then(|g| g.temperature_c).map(f64::from))
+                .reduce(f64::max),
+            battery_percent: battery.and_then(|b| b.percent),
+            rx_bps: total(|i| i.rx_bps),
+            tx_bps: total(|i| i.tx_bps),
+        }
+    }
+}
+
+pub async fn devices(
+    State(db): State<Store>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    let db = db.read().await;
+    if !db.viewers.authorized(&headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let now = boottime();
+    let devices: Vec<_> = db
+        .ids()
+        .into_iter()
+        .map(|id| Overview::from_snapshot(id, db.entries.get(&id), now))
+        .collect();
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(devices)))
+}
+
+pub async fn device(
+    State(db): State<Store>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, StatusCode> {
+    let db = db.read().await;
+    if !db.viewers.authorized(&headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let device: Device = db
+        .ids()
+        .contains(&id)
+        .then(|| db.view(id, boottime()))
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(device)))
+}
+
+pub async fn history(
+    State(db): State<Store>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Query(range): Query<Range>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let history = {
+        let db = db.read().await;
+        if !db.viewers.authorized(&headers) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if !db.ids().contains(&id) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        db.history.clone()
+    };
+    let points: Json<Vec<Point>> = history.points(id, range).await?;
+    let db = db.read().await;
+    if !db.viewers.authorized(&headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if !db.ids().contains(&id) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], points))
 }
 
 pub async fn issue(State(db): State<Store>) -> Result<impl IntoResponse, StatusCode> {
