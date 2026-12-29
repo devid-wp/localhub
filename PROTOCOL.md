@@ -220,3 +220,47 @@ and approving the shown address and fingerprint. The client validates
 the hub certificate chain and IP SAN over HTTPS before submitting to
 `/mobile/v1/pair`. The hub still enforces the original five-minute
 lifetime and single-use redemption using its monotonic clock.
+
+
+## Clipboard capability
+
+Clipboard access is disabled for each new enrollment. The hub stores
+capability grants bound to the enrolled identity and its credential hash.
+Revoking an enrollment purges its pending messages. Re-enrolling with the
+same agent ID requires a new grant. Clipboard authorization does not
+change agent uploads, viewer reads, or owner operations.
+
+| Listener | Method and path | Authorization |
+| --- | --- | --- |
+| Loopback | `GET /admin/clipboard` | Owner |
+| Loopback | `POST /admin/clipboard/{kind}/{id}` | Owner grants clipboard |
+| Loopback | `DELETE /admin/clipboard/{kind}/{id}` | Owner revokes clipboard |
+| LAN HTTPS | `GET /clipboard/v1/state` | Enrolled agent or viewer |
+| LAN HTTPS | `POST /clipboard/v1/outbox/{kind}/{id}/{request_uuid}` | Granted sender and recipient |
+| LAN HTTPS | `GET /clipboard/v1/inbox/{id}` | Granted recipient previews |
+| LAN HTTPS | `POST /clipboard/v1/inbox/{id}/accept` | Granted recipient consumes and reads |
+| LAN HTTPS | `DELETE /clipboard/v1/inbox/{id}` | Granted recipient discards |
+
+Use `agent` or `viewer` as the endpoint kind. Send the existing bearer
+credential. Agents also send `x-localhub-device` with their enrolled UUID.
+Disabled clients receive an empty state with `enabled: false`. Enabled
+clients receive eligible recipients, incoming metadata, and a
+`send_window`. The outgoing request sends that window in
+`x-localhub-clipboard-window`. Its body is plain UTF-8 text with
+`Content-Type: text/plain; charset=utf-8`. A successful send returns
+HTTP 201 and a server-generated message UUID as a JSON string. Preview
+returns plain text with the remaining lifetime in
+`x-localhub-remaining-ms`. Accept returns and removes the text in one
+operation. An acknowledgement or dismissal cannot be replayed.
+
+The hub permits up to 32 messages overall, four per sender and four per
+recipient. At 64 KiB per message, the stored queue holds up to 2 MiB of
+text. Separate per-principal clipboard budgets allow up to 80 requests
+and eight successful sends per minute, subject to existing LAN limits
+and queue capacity. Up to 256 recent send request IDs are held in memory.
+Repeated send IDs and stale windows return HTTP 409. Windows are valid for
+60 seconds on the hub's monotonic clock and bound to its current process,
+so pre-restart requests cannot enqueue after restart. If a send or
+accept response is lost, reconcile with the recipient or refresh the
+inbox before retrying. Clients do not automatically retry transfer
+actions. Clipboard responses use `Cache-Control: no-store`.

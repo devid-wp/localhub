@@ -42,16 +42,16 @@ before installation with `"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --
 
 Use an ARM64 phone or compatible emulator running Android 7.0 or newer.
 With USB debugging enabled and this workstation authorized on the device,
-run from the repository root. The second command uses the Phase 6 build
-in the local output directory. The Phase 6 APK retains application ID
-`io.localhub.monitor` and the Phase 5 debug signing certificate. Its
-version code is 2000. To reproduce an in-place debug update, retain the
+run from the repository root. The second command uses the Phase 7 build
+in the local output directory. The Phase 7 APK retains application ID
+`io.localhub.monitor` and the Phase 5 and 6 debug signing certificate.
+Its version code is 3000. To reproduce an in-place debug update, retain the
 original Gradle debug keystore and point `ANDROID_USER_HOME` at its
 directory before rebuilding. Keep that keystore outside version control.
 
 ```bash
 adb devices -l
-adb -s "$AUTHORIZED_SERIAL" install -r target/localhub-phase6-arm64-debug.apk
+adb -s "$AUTHORIZED_SERIAL" install -r target/localhub-phase7-arm64-debug.apk
 ```
 
 ### Release signing
@@ -129,6 +129,22 @@ last received values and persisted history. Unavailable fields display
 history every 15 seconds while the detail screen is active, with up to
 120 aggregate points. Failed requests back off to a maximum of 30 seconds.
 
+## Clipboard on Android
+
+The **Clipboard** tab shows whether the owner granted access for this
+phone. The owner can find the phone's viewer UUID with
+`localhub hub viewer-list` and grant access using
+`localhub hub clipboard-grant viewer UUID`. The sending and receiving
+endpoints each need a grant. See the [clipboard command guide](../../README.md#local-clipboard).
+
+**Paste & Send** reads the Android clipboard once, after the user selects
+a recipient and taps the button. **Preview** opens an incoming text
+preview. **Copy** consumes the transfer and copies the text locally.
+**Dismiss** discards it. The app clears visible previews when leaving
+the tab or entering the background, and when they expire or vanish
+from the inbox. Android clipboard operations require a focused app.
+A transfer can expire if a device stays offline for more than 60 seconds.
+
 ## Validation
 
 From the repository root, run the native checks in [README.md](../../README.md).
@@ -139,6 +155,7 @@ test uses labeled simulated telemetry to check the standalone frontend.
 ```bash
 cargo build --locked --release
 LOCALHUB_TEST_MOBILE=1 bash tests/viewer.sh
+LOCALHUB_TEST_CLIPBOARD_MOBILE=1 bash tests/clipboard.sh
 bash tests/viewer-qr.sh YOUR_HOST_PRIVATE_IPV4
 python3 tests/mobile-ui.py /path/to/geckodriver
 ```
@@ -146,6 +163,38 @@ python3 tests/mobile-ui.py /path/to/geckodriver
 Set `LOCALHUB_TEST_PROFILE=1` alongside `LOCALHUB_TEST_MOBILE=1` to time two
 30-second windows on Linux with and without one viewer polling over loopback
 TLS. The test reports peak process RSS and CPU as a share of one core.
+
+### Phase 7 results
+
+The signed ARM64 debug APK is 37,519,589 bytes (35.78 MiB). Its SHA-256 is
+`625ff961b4111badf937d7b298831b53cc8b4408e057cfa481c70acd3c9a78a8`.
+The SDK tools verified its application ID, original signing certificate,
+ARM64 ABI and 16 KiB ZIP alignment. Its package version is 0.3.0.
+
+The Linux suite exercised the real release hub and agent binaries,
+including bidirectional Unicode and multiline text, 64 KiB boundary
+checks, replay, permission isolation, revocation, expiration and restart
+behavior. A native Rust harness exercised phone-to-agent round trips using
+the Android app's authenticated transport. Wayland helpers and desktop
+notifications used explicit fixtures. The 320 CSS px Firefox harness
+covered the clipboard controls and existing QR workflow with labeled
+fixtures. The updated APK was built and inspected. Physical Android
+clipboard APIs and GNOME/Niri compositor integration remain to be tested.
+
+The idle profile sampled the same Linux hub and agent before and after
+granting clipboard access. The agent reported every three seconds over
+loopback TLS. There were no pending messages or clipboard polls during
+these measurements. CPU is process ticks as a share of one core.
+
+| Idle window | Time | Hub peak RSS | Hub CPU | Agent peak RSS | Agent CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clipboard disabled | 30.18 s | 9,840 KiB | 0.033% | 6,848 KiB | 0.199% |
+| Clipboard enabled | 30.21 s | 9,880 KiB | 0.000% | 6,864 KiB | 0.232% |
+
+The CPU differences were at the granularity of about one process tick.
+To repeat the idle profile and the real-time expiry check, run
+`tests/clipboard.sh` with `LOCALHUB_TEST_CLIPBOARD_PROFILE=1` and
+`LOCALHUB_TEST_CLIPBOARD_EXPIRY=1`. Mobile resource usage was unmeasured.
 
 ### Phase 6 results
 

@@ -7,6 +7,61 @@ development files. Check SQLite discovery with `pkg-config --modversion sqlite3`
 The Android monitor pairs over LAN HTTPS using `localhub hub viewer-qr` on
 the owner’s trusted display. See the [Android build and pairing guide](apps/mobile/README.md).
 
+## Local clipboard
+
+Update the hub and agent using the [native deployment guide](DEPLOYMENT.md)
+and install the [Android update](apps/mobile/README.md). Clipboard depends
+on LAN HTTPS pairing. A loopback-only agent first needs its own enrolled
+agent credential. A phone can use its existing viewer credential.
+
+On the hub, identify each endpoint with `localhub hub list` for Linux
+agents and `localhub hub viewer-list` for Android phones. The owner grants
+clipboard access separately to each sender and recipient. Agents and
+viewers keep their original monitoring permissions.
+
+```bash
+localhub hub clipboard-grant agent "$LINUX_UUID"
+localhub hub clipboard-grant viewer "$PHONE_UUID"
+localhub hub clipboard-list
+localhub hub clipboard-revoke viewer "$PHONE_UUID"
+```
+
+On Linux, use a terminal in the same user Wayland session as the clipboard.
+Install `wl-clipboard` for `wl-copy` and `wl-paste`, including on GNOME or
+Niri. The commands use the enrolled agent identity and run on demand.
+
+```bash
+localhub clipboard list
+localhub clipboard send viewer "$PHONE_UUID"
+localhub clipboard inbox
+localhub clipboard inbox --notify
+localhub clipboard receive "$MESSAGE_UUID"
+localhub clipboard dismiss "$MESSAGE_UUID"
+```
+
+Use `send agent "$LINUX_UUID"` for an agent recipient. The default send
+reads the existing clipboard once. Use `send viewer "$PHONE_UUID" --stdin`
+for text explicitly piped from another command. `inbox` lists metadata
+and message IDs. `--notify` also runs `notify-send` when something is
+pending, with generic copy and no message text. `receive` consumes the
+message and copies it to the local clipboard. `dismiss` discards it.
+If copying fails after the hub accepts a receive, ask the sender to resend.
+
+On Android, open **Clipboard**, choose a recipient and tap **Paste & Send**.
+Use **Preview**, **Copy**, or **Dismiss** on incoming messages. Copy and
+paste require the app to be in the foreground.
+
+Transfers support 1–65,536 bytes of UTF-8 text and expire after 60 seconds.
+Both sides require a current clipboard grant. The trusted hub terminates
+TLS and keeps pending text only in memory and removes it on acceptance, dismissal, expiry,
+revocation, or restart. The Linux copy path uses memory-backed temporary
+storage for `wl-copy` and passes its sensitive-content hint when
+supported. The Android copy path marks the content sensitive. After a user
+copies a message, the destination system and any clipboard history manager
+control how long that local copy remains. Desktop clipboard tools and
+notification services must be available for their corresponding actions.
+See the [wl-clipboard manual](https://man.archlinux.org/man/wl-clipboard.1.en).
+
 ## Native installation and background services
 
 See [Native deployment](DEPLOYMENT.md) for the CachyOS laptop hub, Arch

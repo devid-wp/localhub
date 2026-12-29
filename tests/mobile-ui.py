@@ -89,7 +89,8 @@ def run(driver):
               document.body.prepend(banner);
               const id = 'a98b778e-b478-4f65-ba91-9c7372915180';
               window.fixture = { calls: 0, offline: false, lost: false, revoked: false,
-                                 scanError: 'camera_denied', confirmations: 0 };
+                                 scanError: 'camera_denied', confirmations: 0,
+                                 clipEnabled: false, clipPending: true, clipSent: 0, clipCopied: 0 };
               const state = window.fixture;
               function check() {
                 state.calls++;
@@ -120,6 +121,22 @@ def run(driver):
                   return {device_id:id, online:!state.offline, last_seen_ms:Date.now(),
                           snapshot: {hostname:'Test node', uptime_seconds:3600,
                                      advanced:{cores:[{id:0,percent:12}]}}};
+                },
+                clipboard: {
+                  state: async () => ({
+                    enabled: state.clipEnabled,
+                    recipients: state.clipEnabled ? [{peer:{kind:'agent',id},label:'Test laptop'}] : [],
+                    incoming: state.clipEnabled && state.clipPending ? [{
+                      id:'test-clipboard-message',sender:{label:'Test laptop'},bytes:15,remaining_ms:1000
+                    }] : []
+                  }),
+                  send: async to => {
+                    if (to.id !== id) throw 'invalid';
+                    state.clipSent++;
+                  },
+                  preview: async () => ({text:'TEST FIXTURE clipboard',remaining_ms:450}),
+                  accept: async () => { state.clipCopied++; state.clipPending = false; },
+                  dismiss: async () => { state.clipPending = false; }
                 },
                 history: async () => [
                   {at_ms:Date.now()-60000,mean:{cpu_percent:32}},
@@ -182,6 +199,29 @@ def run(driver):
         until(lambda: js("return document.querySelector('#status').textContent === 'Reconnecting'"))
         js("fixture.lost = false")
         until(lambda: js("return document.querySelector('#status').textContent === 'Connected'"))
+        js("document.querySelector('#tab-clipboard').click()")
+        until(lambda: js("return document.querySelector('#clipboard-state').textContent.includes('disabled')"))
+        assert js("return document.querySelector('#clipboard-send').hidden")
+        js("fixture.clipEnabled = true; document.querySelector('#refresh').click()")
+        until(lambda: js("return !document.querySelector('#clipboard-send').hidden"))
+        assert js("return document.querySelector('#clipboard-paste').disabled && fixture.clipSent === 0")
+        js("""
+          const select = document.querySelector('#clipboard-recipient');
+          select.selectedIndex = 1;
+          select.dispatchEvent(new Event('change'));
+          document.querySelector('#clipboard-paste').click();
+        """)
+        until(lambda: js("return fixture.clipSent === 1"))
+        js("document.querySelector('.clipboard-message button').click()")
+        until(lambda: js("return document.querySelector('.clipboard-preview')?.textContent.includes('TEST FIXTURE')"))
+        until(lambda: js("return !document.querySelector('.clipboard-preview')?.textContent"))
+        js("document.querySelector('.clipboard-message button:nth-child(2)').click()")
+        until(lambda: js("return fixture.clipCopied === 1 && !document.querySelector('#clipboard-empty').hidden"))
+        js("fixture.clipPending = true; document.querySelector('#refresh').click()")
+        until(lambda: js("return !!document.querySelector('.clipboard-message button:nth-child(3)')"))
+        js("document.querySelector('.clipboard-message button:nth-child(3)').click()")
+        until(lambda: js("return !fixture.clipPending && !document.querySelector('#clipboard-empty').hidden"))
+        assert js("return document.documentElement.scrollWidth === 320")
         js("document.querySelector('#tab-connection').click()")
         until(lambda: js("return !document.querySelector('#settings').hidden"))
         assert js("return document.querySelector('#relocate input').value === 'https://192.168.0.2:8788'")
@@ -194,7 +234,7 @@ def run(driver):
         js("fixture.revoked = true")
         until(lambda: js("return !document.querySelector('#setup').hidden"))
         assert js("return document.querySelector('#notice').textContent.includes('Viewer access ended')")
-        print("Firefox at 320 CSS px passed fixture QR confirmation, manual fallback, rendering, back, pause, recovery and revocation")
+        print("Firefox at 320 CSS px passed fixture clipboard and QR workflows, rendering, back, pause, recovery and revocation")
     finally:
         if session:
             try:
