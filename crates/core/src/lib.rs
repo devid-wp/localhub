@@ -24,6 +24,8 @@ pub struct Snapshot {
     pub swap: Option<Capacity>,
     pub root_disk: Option<Capacity>,
     pub nvidia: Option<Vec<Gpu>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced: Option<Advanced>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +45,7 @@ pub struct Gpu {
 impl Snapshot {
     pub fn valid(&self) -> bool {
         self.version == 1
+            && self.advanced.as_ref().is_none_or(Advanced::valid)
             && !self.device_id.is_nil()
             && self.sampled_at_ms > 0
             && self.sampled_at_ms <= now_ms() + 60000
@@ -169,3 +172,6 @@ pub fn fingerprint(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+
+mod advanced;
+pub use advanced::*;

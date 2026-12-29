@@ -277,6 +277,7 @@ mod tests {
                 swap: None,
                 root_disk: None,
                 nvidia: None,
+                advanced: None,
             },
         };
         assert!(entry.view(received + Duration::from_secs(9)).online);

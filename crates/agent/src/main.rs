@@ -45,17 +45,27 @@ async fn run(id: Uuid) -> Result<(), Error> {
         return Err("interval must be 1..=86400 seconds".into());
     }
 
+    let collector = localhub_agent::Collector::default();
     let mut failures = 0u32;
     loop {
         let start = Instant::now();
-        let sample = snapshot(id).await;
-        let result = client
-            .post(&url)
-            .header("x-localhub-interval", seconds)
-            .bearer_auth(&token)
-            .json(&sample)
-            .send()
-            .await;
+        let mut sample = collector.sample(id).await;
+        let submit = |s: &localhub_core::Snapshot| {
+            client
+                .post(&url)
+                .header("x-localhub-interval", seconds)
+                .bearer_auth(&token)
+                .json(s)
+                .send()
+        };
+        let mut result = submit(&sample).await;
+        if result
+            .as_ref()
+            .is_ok_and(|r| matches!(r.status().as_u16(), 413 | 422))
+        {
+            sample.advanced = None;
+            result = submit(&sample).await;
+        }
         match result {
             Ok(r) if r.status().is_success() => {
                 if failures > 0 {
