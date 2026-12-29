@@ -1,3 +1,4 @@
+mod cli;
 mod history;
 mod registry;
 mod tls;
@@ -43,6 +44,7 @@ impl Entry {
     }
 }
 struct Database {
+    lan: Option<std::net::SocketAddrV4>,
     history: history::History,
     entries: BTreeMap<Uuid, Entry>,
     registry: registry::Registry,
@@ -91,20 +93,31 @@ async fn limit_lan(
     }
     Ok(next.run(req).await)
 }
+fn authorized_device(db: &Database, headers: &HeaderMap, id: Uuid) -> bool {
+    bearer(headers)
+        .map(localhub_core::fingerprint)
+        .is_some_and(|hash| {
+            db.registry
+                .tokens
+                .get(&id)
+                .is_some_and(|expected| bool::from(expected.as_bytes().ct_eq(hash.as_bytes())))
+        })
+}
+async fn identity(State(db): State<Store>, Path(id): Path<Uuid>, headers: HeaderMap) -> StatusCode {
+    let db = db.read().await;
+    if authorized_device(&db, &headers, id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
+}
 async fn remote(
     State(db): State<Store>,
     headers: HeaderMap,
     Json(snapshot): Json<Snapshot>,
 ) -> StatusCode {
     let mut db = db.write().await;
-    let supplied = bearer(&headers).map(localhub_core::fingerprint);
-    let authenticated = supplied.is_some_and(|hash| {
-        db.registry
-            .tokens
-            .get(&snapshot.device_id)
-            .is_some_and(|expected| bool::from(expected.as_bytes().ct_eq(hash.as_bytes())))
-    });
-    if !authenticated {
+    if !authorized_device(&db, &headers, snapshot.device_id) {
         return StatusCode::UNAUTHORIZED;
     }
     if db
@@ -212,13 +225,18 @@ async fn main() -> Result<(), Error> {
         .map(|s| s.into_string().map_err(|_| "invalid argument"))
         .collect::<Result<Vec<_>, _>>()?;
     if !args.is_empty() {
-        return registry::admin(&args).await;
+        return cli::admin(&args).await;
     }
     let dir = localhub_core::private_dir("hub")?;
     let lock = std::fs::File::open(&dir)?;
     lock.try_lock().map_err(|_| "hub state already in use")?;
     let history = history::History::start(dir.join("history.sqlite3"))?;
+    let lan = std::env::var("LOCALHUB_LAN_ADDR")
+        .ok()
+        .map(|s| s.parse())
+        .transpose()?;
     let db = Arc::new(RwLock::new(Database {
+        lan,
         history: history.clone(),
         entries: BTreeMap::new(),
         registry: registry::Registry::load(dir.join("devices.json"))?,
@@ -232,12 +250,12 @@ async fn main() -> Result<(), Error> {
         tokio::select! {_=terminate.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
     };
     let serve = async move {
-        if let Some(s) = std::env::var_os("LOCALHUB_LAN_ADDR") {
-            let addr = s.to_str().ok_or("invalid LAN address")?.parse()?;
+        if let Some(addr) = lan {
             let config = tls::configure(&dir, addr).await?;
             let lan = Router::new()
                 .route("/health", get(|| async { "ok" }))
                 .route("/api/v1/metrics", post(remote))
+                .route("/api/v1/identity/{id}", axum::routing::head(identity))
                 .route("/api/v1/pair", post(registry::pair))
                 .layer(DefaultBodyLimit::max(16384))
                 .layer(middleware::from_fn_with_state(db.clone(), limit_lan))

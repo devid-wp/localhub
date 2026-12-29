@@ -449,9 +449,10 @@ impl History {
     }
 }
 pub async fn status(State(store): State<Store>) -> Json<serde_json::Value> {
-    let h = &store.read().await.history;
+    let db = store.read().await;
+    let h = &db.history;
     Json(
-        serde_json::json!({"storage":h.healthy.load(Ordering::Relaxed),"dropped":h.dropped.load(Ordering::Relaxed),"tiers":h.config.tiers,"flush_secs":h.config.flush.as_secs()}),
+        serde_json::json!({"lan":db.lan,"storage":h.healthy.load(Ordering::Relaxed),"dropped":h.dropped.load(Ordering::Relaxed),"tiers":h.config.tiers,"flush_secs":h.config.flush.as_secs()}),
     )
 }
 pub async fn query(

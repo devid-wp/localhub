@@ -163,41 +163,6 @@ pub async fn pair(
     Ok(token)
 }
 
-pub async fn admin(args: &[String]) -> Result<(), Error> {
-    let url = format!("http://{}/admin", localhub_core::address()?);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()?;
-    let request = match args {
-        [cmd] if cmd == "code" => client.post(format!("{url}/code")),
-        [cmd] if cmd == "list" => client.get(format!("{url}/devices")),
-        [cmd, id] if cmd == "revoke" => {
-            client.delete(format!("{url}/devices/{}", id.parse::<Uuid>()?))
-        }
-        _ => return Err("usage: localhub-hub [code|list|revoke UUID]".into()),
-    };
-    let response = request
-        .bearer_auth(localhub_core::token()?)
-        .send()
-        .await?
-        .error_for_status()?;
-    if args[0] == "list" {
-        let records = response.json::<Vec<serde_json::Value>>().await?;
-        for record in records {
-            println!(
-                "{} online={}",
-                record["device_id"].as_str().ok_or("invalid device ID")?,
-                record["online"]
-            )
-        }
-    } else if args[0] == "code" {
-        println!("{}", response.text().await?)
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
