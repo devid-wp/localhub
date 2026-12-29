@@ -1,3 +1,4 @@
+pub mod transport;
 use localhub_core::{Capacity, Gpu, Snapshot, now_ms};
 use std::{fs, io, path::PathBuf, time::Duration};
 use tokio::time::{sleep, timeout};

@@ -1,3 +1,4 @@
+mod tls;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
@@ -103,10 +104,23 @@ fn app(token: String) -> Router {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Error> {
+    let dir = localhub_core::private_dir("hub")?;
+    let lock = std::fs::File::open(&dir)?;
+    lock.try_lock().map_err(|_| "hub state already in use")?;
     let router = app(localhub_core::token()?);
     let listener = tokio::net::TcpListener::bind(localhub_core::address()?).await?;
     eprintln!("Listening on {}", listener.local_addr()?);
-    axum::serve(listener, router).await?;
+    let local = axum::serve(listener, router);
+    if let Some(s) = std::env::var_os("LOCALHUB_LAN_ADDR") {
+        let addr = s.to_str().ok_or("invalid LAN address")?.parse()?;
+        let config = tls::configure(&dir, addr).await?;
+        let lan = Router::new().route("/health", get(|| async { "ok" }));
+        let server = axum_server::bind_rustls(std::net::SocketAddr::V4(addr), config)
+            .serve(lan.into_make_service());
+        tokio::select! {r=local=>r?,r=server=>r?}
+    } else {
+        local.await?;
+    }
     Ok(())
 }
 fn heartbeat(headers: &HeaderMap) -> Option<Duration> {

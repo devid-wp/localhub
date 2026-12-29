@@ -1,25 +1,12 @@
 use localhub_agent::{device_id, snapshot};
 use localhub_core::Error;
-use std::{env, path::PathBuf, time::Duration};
+use std::{env, time::Duration};
 use tokio::{
     signal::unix::{SignalKind, signal},
     time::{Instant, sleep, sleep_until},
 };
 use uuid::Uuid;
 
-fn state_dir() -> Result<PathBuf, Error> {
-    let path = env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".local/state"))
-        })
-        .ok_or("set an absolute XDG_STATE_HOME or HOME")?;
-    Ok(path.join("localhub"))
-}
 fn retry(failures: u32) -> Duration {
     Duration::from_secs((1u64 << failures.min(5)).min(30))
 }
@@ -83,7 +70,7 @@ async fn main() -> Result<(), Error> {
     else {
         return Err("usage: localhub-agent snapshot|run".into());
     };
-    let id = device_id(state_dir()?)?;
+    let id = device_id(localhub_core::state_dir()?)?;
     if cmd == "snapshot" {
         serde_json::to_writer(std::io::stdout(), &snapshot(id).await)?;
         println!();

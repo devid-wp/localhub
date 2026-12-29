@@ -101,3 +101,71 @@ pub fn token() -> Result<String, Error> {
     }
     Ok(token.to_owned())
 }
+pub fn state_dir() -> Result<PathBuf, Error> {
+    let path = env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/state"))
+        })
+        .ok_or("set an absolute XDG_STATE_HOME or HOME")?;
+    Ok(path.join("localhub"))
+}
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+};
+
+pub fn private_dir(name: &str) -> Result<PathBuf, Error> {
+    let path = state_dir()?.join(name);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&path)?;
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err("LocalHub private directory must be mode 700".into());
+    }
+    Ok(path)
+}
+pub fn private_read(path: &Path) -> Result<Vec<u8>, Error> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        return Err("LocalHub private file must be mode 600".into());
+    }
+    Ok(fs::read(path)?)
+}
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let dir = path.parent().ok_or("missing state directory")?;
+    let tmp = dir.join(Uuid::new_v4().to_string());
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| -> Result<(), Error> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+pub fn fingerprint(bytes: &[u8]) -> String {
+    use ring::digest::{SHA256, digest};
+    digest(&SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
